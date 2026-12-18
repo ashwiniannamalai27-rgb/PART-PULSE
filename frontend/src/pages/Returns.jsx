@@ -47,7 +47,7 @@ export default function Returns({ session, notify, onNavigate }) {
               <div><strong>Return #{item.id} · Order #{item.order_id}</strong><p className="muted">{item.reason} · {formatDateTime(item.created_at)} · evidence: {item.evidence || 'provided'}</p>
                 <p className="muted">Seller response: {item.seller_response || 'pending'} · pickup: {item.pickup_status}</p></div>
               <div className="row-right"><StatusPill status={item.status} /><StatusPill status={item.refund_status} />
-                {session?.company && <Button size="sm" variant="secondary" disabled={busy} onClick={() => act(() => api.post(`returns/${item.id}/seller-response`, { decision: 'pickup scheduled' }), 'Return pickup scheduled by seller.')} icon={RotateCcw}>Schedule pickup</Button>}
+                {(session?.role === 'admin' || session?.user === item.seller) && <Button size="sm" variant="secondary" disabled={busy} onClick={() => act(() => api.post(`returns/${item.id}/seller-response`, { decision: 'pickup scheduled' }), 'Return pickup scheduled by seller.')} icon={RotateCcw}>Schedule pickup</Button>}
                 {isAdmin && <Button size="sm" disabled={busy} onClick={() => act(() => api.post(`returns/${item.id}/refund`, {}), 'Demo refund recorded. No real funds moved.')} icon={Wallet}>Issue demo refund</Button>}
               </div>
             </div>
@@ -68,7 +68,8 @@ export default function Returns({ session, notify, onNavigate }) {
                     <p>{plan.kind} · source #{plan.source} {plan.replacement ? `→ replacement #${plan.replacement}` : ''}</p>
                     <p className="muted">{plan.hours}h · {formatMoney(plan.cost)}</p>
                     <div className="button-row"><Button size="sm" variant="secondary" disabled={busy} onClick={() => act(() => api.post(`plans/${plan.id}/approve`, { decision: 'approve', role: 'buyer', note: 'Replan approval' }), 'Alternate plan approved.')} icon={CheckCircle2}>Approve</Button>
-                      <Button size="sm" disabled={busy} onClick={() => act(() => api.post('orders', { plan_id: plan.id, engineer_approved: true }), 'Replacement order created after fresh approval.')} icon={RefreshCcw}>Create replacement order</Button></div>
+                      <Button size="sm" disabled={busy || plan.status !== 'reserved'} onClick={() => act(() => api.post('orders', { plan_id: plan.id }), 'Replacement order created after fresh approval.')} icon={RefreshCcw}>Create replacement order</Button></div>
+                    {plan.status !== 'reserved' && <p className="muted">Open the emergency workspace to record the required approvals and reserve this plan before ordering.</p>}
                   </article>
                 ))}</div>
               )}

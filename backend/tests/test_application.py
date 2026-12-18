@@ -64,6 +64,8 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(passport.status_code, 200)
         fields = passport.get_json()["passport"]
         self.assertIn("manufacture_date", fields["unknown_fields"])
+        self.assertNotIn("quantity", fields)
+        self.assertNotIn("reserve", fields)
 
     def test_emergency_search_plans_and_hidden_sources(self):
         self.login(self.client)
@@ -83,14 +85,20 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(chain.status_code, 200)
         self.assertTrue(chain.get_json()["chains"])
 
+    def admin_client(self):
+        client = self.app.test_client()
+        self.login(client, "admin")
+        return client
+
     def _create_reserved_order(self, buyer_client, seller_client, reason_otp=True):
         self.login(buyer_client)
+        admin = self.admin_client()
         created = buyer_client.post("/api/recovery/cases", json={"part_model": "BR6205", "downtime_rate": 1000})
         case_id = created.get_json()["id"]
         search = buyer_client.post(f"/api/recovery/cases/{case_id}/search", json={}).get_json()
         direct = next(plan for plan in search["plans"] if plan["kind"] == "direct")
-        self.assertEqual(buyer_client.post(f"/api/plans/{direct['id']}/approve",
-                                           json={"decision": "approve", "role": "engineer"}).status_code, 200)
+        self.assertEqual(admin.post(f"/api/plans/{direct['id']}/approve",
+                                    json={"decision": "approve", "role": "engineer"}).status_code, 200)
         self.assertEqual(buyer_client.post(f"/api/plans/{direct['id']}/reserve", json={}).status_code, 200)
         ordered = buyer_client.post("/api/orders", json={"plan_id": direct["id"], "engineer_approved": True})
         self.assertEqual(ordered.status_code, 201, ordered.get_json())
@@ -184,6 +192,113 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(ranking.status_code, 200)
         self.assertTrue(ranking.get_json()["ranking"])
         self.assertIn("verified customer events only", ranking.get_json()["note"].lower())
+
+
+    def _restore_quantity(self, part_id, quantity):
+        with connect() as conn:
+            conn.execute("UPDATE parts SET quantity=? WHERE id=?", (quantity, part_id))
+            conn.commit()
+
+    def test_approval_roles_are_enforced(self):
+        buyer = self.app.test_client()
+        self.login(buyer)
+        admin = self.admin_client()
+        created = buyer.post("/api/recovery/cases", json={"part_model": "BR6205", "downtime_rate": 1000})
+        case_id = created.get_json()["id"]
+        plans = buyer.post(f"/api/recovery/cases/{case_id}/search", json={}).get_json()["plans"]
+        direct = next(plan for plan in plans if plan["kind"] == "direct")
+        denied = buyer.post(f"/api/plans/{direct['id']}/approve", json={"decision": "approve", "role": "engineer"})
+        self.assertEqual(denied.status_code, 403)
+        approved = admin.post(f"/api/plans/{direct['id']}/approve", json={"decision": "approve", "role": "engineer"})
+        self.assertEqual(approved.status_code, 200, approved.get_json())
+        self.assertEqual(buyer.post(f"/api/plans/{direct['id']}/reserve", json={}).status_code, 200)
+        self.assertEqual(buyer.post(f"/api/plans/{direct['id']}/cancel", json={}).status_code, 200)
+
+    def test_chain_approval_roles_and_linked_replenishment(self):
+        buyer = self.app.test_client()
+        self.login(buyer)
+        admin = self.admin_client()
+        donor = self.app.test_client(); self.login(donor, "Engineer Demo")
+        replacement = self.app.test_client(); self.login(replacement, "Courier Demo")
+        created = buyer.post("/api/recovery/cases", json={"part_model": "BR6205", "downtime_rate": 1000})
+        case_id = created.get_json()["id"]
+        plans = buyer.post(f"/api/recovery/cases/{case_id}/search", json={}).get_json()["plans"]
+        chain = next(plan for plan in plans if plan["kind"] == "conditional chain")
+        with connect() as conn:
+            source_company = conn.execute("SELECT company_id FROM parts WHERE id=?", (chain["source"],)).fetchone()["company_id"]
+            source_qty = conn.execute("SELECT quantity FROM parts WHERE id=?", (chain["source"],)).fetchone()["quantity"]
+            replacement_qty = conn.execute("SELECT quantity FROM parts WHERE id=?", (chain["replacement"],)).fetchone()["quantity"]
+        self.addCleanup(self._restore_quantity, chain["source"], source_qty)
+        self.addCleanup(self._restore_quantity, chain["replacement"], replacement_qty)
+        early = buyer.post(f"/api/plans/{chain['id']}/reserve", json={})
+        self.assertEqual(early.status_code, 400)
+        self.assertIn("engineer approval", early.get_json()["error"].lower())
+        self.assertEqual(admin.post(f"/api/plans/{chain['id']}/approve",
+                                    json={"decision": "approve", "role": "engineer"}).status_code, 200)
+        self.assertEqual(donor.post(f"/api/plans/{chain['id']}/approve",
+                                    json={"decision": "approve", "role": "donor"}).status_code, 200)
+        self.assertEqual(replacement.post(f"/api/plans/{chain['id']}/approve",
+                                          json={"decision": "approve", "role": "replacement"}).status_code, 200)
+        self.assertEqual(buyer.post(f"/api/plans/{chain['id']}/reserve", json={}).status_code, 200)
+        ordered = buyer.post("/api/orders", json={"plan_id": chain["id"]})
+        self.assertEqual(ordered.status_code, 201, ordered.get_json())
+        linked_id = ordered.get_json()["linked_order_id"]
+        self.assertTrue(linked_id)
+        with connect() as conn:
+            linked = conn.execute("SELECT * FROM orders WHERE id=?", (linked_id,)).fetchone()
+            linked_buyer_company = conn.execute("SELECT company_id FROM users WHERE id=?", (linked["buyer_id"],)).fetchone()["company_id"]
+            linked_seller_company = conn.execute("SELECT company_id FROM users WHERE id=?", (linked["seller_id"],)).fetchone()["company_id"]
+            replacement_company = conn.execute("SELECT company_id FROM parts WHERE id=?", (chain["replacement"],)).fetchone()["company_id"]
+        self.assertEqual(linked_buyer_company, source_company)
+        self.assertEqual(linked_seller_company, replacement_company)
+        self.assertEqual(linked["source_part_id"], chain["replacement"])
+
+    def test_inspection_failure_auto_replans_and_closes_chat(self):
+        seller = self.app.test_client()
+        order_id, otp = self._create_reserved_order(self.client, seller)
+        self.assertEqual(self.client.post(f"/api/orders/{order_id}/receipt", json={"otp": otp}).status_code, 200)
+        failed = self.client.post(f"/api/orders/{order_id}/inspection", json={
+            "accepted": False, "reason": "inspection failed", "evidence": "wrong voltage measured",
+        })
+        self.assertEqual(failed.status_code, 200, failed.get_json())
+        self.assertTrue(failed.get_json()["replan_case_id"])
+        duplicate = self.client.post(f"/api/orders/{order_id}/inspection", json={"accepted": False, "evidence": "again"})
+        self.assertEqual(duplicate.status_code, 409)
+        chat = self.client.get(f"/api/orders/{order_id}/chat")
+        self.assertTrue(chat.get_json()["read_only"])
+        self.assertEqual(self.client.post(f"/api/orders/{order_id}/chat", json={"body": "late"}).status_code, 409)
+
+    def test_courier_delivery_list_chat_and_otp_visibility(self):
+        seller = self.app.test_client()
+        order_id, _ = self._create_reserved_order(self.client, seller)
+        courier = self.app.test_client(); self.login(courier, "Courier Demo")
+        visible = courier.get("/api/orders").get_json()["orders"]
+        self.assertTrue(any(order["id"] == order_id for order in visible))
+        self.assertEqual(courier.get(f"/api/orders/{order_id}/chat").status_code, 200)
+        detail = courier.get(f"/api/orders/{order_id}").get_json()["order"]
+        self.assertTrue(detail["shipment"]["otp_demo"])
+        buyer_detail = self.client.get(f"/api/orders/{order_id}").get_json()["order"]
+        self.assertNotIn("otp_demo", buyer_detail["shipment"])
+        self.assertEqual(courier.post(f"/api/orders/{order_id}/tracking",
+                                      json={"status": "delivered"}).status_code, 400)
+        self.assertEqual(courier.post(f"/api/orders/{order_id}/tracking",
+                                      json={"status": "in transit"}).status_code, 200)
+
+    def test_admin_complaint_and_fraud_validation(self):
+        admin = self.admin_client()
+        missing_company = admin.post("/api/admin/complaints", json={"reason": "quality review"})
+        self.assertEqual(missing_company.status_code, 400)
+        complaint = admin.post("/api/admin/complaints", json={"company_id": self.company_id("Factory A"), "reason": "quality review"})
+        self.assertEqual(complaint.status_code, 201, complaint.get_json())
+        invalid_fraud = admin.post("/api/admin/fraud", json={"company_id": "not-a-number", "reason": "review"})
+        self.assertEqual(invalid_fraud.status_code, 400)
+
+    def test_invalid_query_inputs_return_400(self):
+        self.login(self.client)
+        self.assertEqual(self.client.get("/api/catalogue?min_price=abc").status_code, 400)
+        discovery = self.client.post("/api/discovery", json={"part_model": "BR6205", "source_company_id": "abc"})
+        self.assertEqual(discovery.status_code, 400)
+        self.assertEqual(self.client.post("/api/admin/fraud", json={"company_id": 1, "reason": "x"}).status_code, 403)
 
 
 if __name__ == "__main__":

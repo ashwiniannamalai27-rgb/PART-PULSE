@@ -66,7 +66,6 @@ export default function Catalogue({ notify, onNavigate }) {
             <Detail label="Manufacturer / company" value={passport.company?.name} />
             <Detail label="Model number" value={passport.model} />
             <Detail label="Condition" value={passport.condition} />
-            <Detail label="Quantity" value={passport.quantity} />
             <Detail label="Manufacturing date" value={passport.manufacture_date} />
             <Detail label="Previous usage hours" value={passport.usage_hours} />
             <Detail label="Source" value={passport.source} />

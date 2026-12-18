@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { AlertTriangle, ClipboardCheck, FileCheck2, ShieldAlert } from 'lucide-react'
 import { api, formatDateTime } from '../api.js'
-import { Button, EmptyState, Field, Input, Loading, Section, StatusPill, Tabs, Textarea } from '../components/ui.jsx'
+import { Button, EmptyState, Field, Input, Loading, Section, Select, StatusPill, Tabs, Textarea } from '../components/ui.jsx'
 
 export default function Admin({ notify }) {
   const [data, setData] = useState(null)
@@ -9,6 +9,7 @@ export default function Admin({ notify }) {
   const [tab, setTab] = useState('verification')
   const [fraud, setFraud] = useState({ company_id: '', reason: '', entity: '', entity_id: '' })
   const [complaintReason, setComplaintReason] = useState('')
+  const [complaintCompany, setComplaintCompany] = useState('')
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -62,8 +63,11 @@ export default function Admin({ notify }) {
         <Section title="Payment / refund disputes"><EmptyState title="Dispute review" description="Disputes appear here after a buyer or seller flags a payment or return." />
           {data.disputes?.map((item) => <div className="list-row" key={item.id}><strong>Return #{item.id}</strong><StatusPill status={item.refund_status} /></div>)}</Section>
         <Section title="Product complaints" subtitle="Companies may file complaints; admin updates status.">
-          <form className="inline-form" onSubmit={(e) => { e.preventDefault(); act(() => api.post('admin/complaints', { reason: complaintReason }), 'Complaint filed.'); setComplaintReason('') }}>
-            <Field label="New complaint reason"><Input value={complaintReason} onChange={(e) => setComplaintReason(e.target.value)} required /></Field><Button type="submit" disabled={busy}>File complaint</Button>
+          <form className="inline-form" onSubmit={(e) => { e.preventDefault(); act(() => api.post('admin/complaints', { company_id: Number(complaintCompany), reason: complaintReason }), 'Complaint filed.'); setComplaintReason('') }}>
+            <Field label="Company" required><Select value={complaintCompany} onChange={(e) => setComplaintCompany(e.target.value)} required>
+              <option value="">Select company</option>{(data.companies || []).map((company) => <option key={company.id} value={company.id}>{company.name}</option>)}
+            </Select></Field>
+            <Field label="New complaint reason"><Input value={complaintReason} onChange={(e) => setComplaintReason(e.target.value)} required /></Field><Button type="submit" disabled={busy || !complaintCompany}>File complaint</Button>
           </form>
           <div className="list-stack">{data.complaints?.map((item) => (
             <div className="list-row" key={item.id}><div><strong>Complaint #{item.id}</strong><p className="muted">{item.reason}</p></div>

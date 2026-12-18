@@ -111,7 +111,7 @@ export default function Dashboard({ data, refresh, onNavigate, notify }) {
           )}
         </Section>
 
-        <Section title="Invoices, payments & refunds" subtitle="Demo ledger entries only. No real funds are handled.">
+        <Section title="Payments & refunds" subtitle="Demo ledger entries only. No invoice or tax document is generated; no real funds are handled.">
           {!data.payments?.length ? <EmptyState title="No payment entries" description="Demo payment appears after ordering." /> : (
             <div className="list-stack">
               {data.payments.map((payment) => (

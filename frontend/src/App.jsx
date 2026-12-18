@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { Activity, BarChart3, Boxes, Building2, ClipboardList, LayoutDashboard, LogOut, Menu, PackageSearch, RotateCcw, Search, ShieldCheck, Siren, X } from 'lucide-react'
 import { api } from './api.js'
+import { Button } from './components/ui.jsx'
 import Admin from './pages/Admin.jsx'
 import Auth from './pages/Auth.jsx'
 import Catalogue from './pages/Catalogue.jsx'
@@ -73,6 +74,7 @@ export default function App() {
   function navigate(next, nextOptions = {}) {
     setPage(next)
     setOptions(nextOptions)
+    setError('')
     setSidebarOpen(false)
     if (session && !dashboard) loadDashboard()
   }

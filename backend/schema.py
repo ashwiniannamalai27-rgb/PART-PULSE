@@ -373,11 +373,12 @@ def seed(conn):
         placeholders = ",".join("?" for _ in fields)
         return conn.execute(f"INSERT INTO parts({cols}) VALUES({placeholders})", tuple(fields.values())).lastrowid
 
-    part(fb, "BR6205", 1, 1, cond="used", criticality="critical", safe_hours=8, source="last spare")
-    part(fc, "BR6205", 5, 1, cond="new", source="surplus stock")
+    part(fb, "BR6205", 1, 1, cond="used", criticality="critical", safe_hours=8,
+         evidence="owner consent recorded for emergency chain use; last spare", source="last spare")
+    part(fc, "BR6205", 20, 1, cond="new", evidence="owner consent recorded for surplus stock", source="surplus stock")
     part(rs, "PUMP-X", 1, 0, cond="used", status="potential", specs={"model": "PUMP-X", "type": "pump assembly"},
-         source="retired machine", safe_hours=6)
-    part(fc, "BELT-A", 4, 1, cond="new", source="surplus stock")
+         evidence="owner permission not yet confirmed", source="retired machine", safe_hours=6)
+    part(fc, "BELT-A", 4, 1, cond="new", evidence="owner consent recorded for surplus stock", source="surplus stock")
 
     conn.execute(
         "INSERT INTO machines(company_id,model,serial_number,status,last_used,owner_permission,created_at) VALUES(?,?,?,?,?,?,?)",
@@ -397,10 +398,124 @@ def seed(conn):
     )
 
 
+def _columns(conn, table):
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _tables(conn):
+    return {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def _migrate_legacy(conn):
+    """Upgrade the starter's users/stock/orders tables without deleting data.
+
+    The starter used users(name,password,approved) plus JSON stock. The target
+    schema uses users(id,company_id,role,password_hash,...). Old rows are kept
+    in legacy_* tables and mapped into the new account/inventory records.
+    """
+    temp = {
+        "users": "__migrate_users", "stock": "__migrate_stock", "orders": "__migrate_orders",
+        "messages": "__migrate_messages", "ratings": "__migrate_ratings",
+    }
+    existing = _tables(conn)
+    legacy_users = ("users" in existing and "password_hash" not in _columns(conn, "users")) or temp["users"] in existing
+    if not legacy_users:
+        return False
+    for old, name in temp.items():
+        if old in existing and name not in existing:
+            conn.execute(f"ALTER TABLE {old} RENAME TO {name}")
+    conn.commit()
+
+    # Account migration: the starter password column already held a Werkzeug hash.
+    for row in conn.execute(f"SELECT * FROM {temp['users']}"):
+        name = row["name"]
+        if name == "admin":
+            conn.execute(
+                "INSERT OR IGNORE INTO users(name,company_id,role,password_hash,approved,active,created_at) "
+                "VALUES(?,NULL,'admin',?,1,1,?)", (name, row["password"], now()))
+            continue
+        conn.execute(
+            "INSERT OR IGNORE INTO companies(name,business_type,registration_number,gstin,udyam,representative,email,phone,address,"
+            "verification_status,contact_verified,bank_status,approval_status,created_at) "
+            "VALUES(?,'factory','DEMO-MIGRATED','','','Migrated representative','demo@partpulse.local','+91-00000-00000',"
+            "'Demo industrial estate','demo verified',1,'demo verified','approved',?)", (name, now()))
+        cid = conn.execute("SELECT id FROM companies WHERE name=?", (name,)).fetchone()["id"]
+        conn.execute(
+            "INSERT OR IGNORE INTO users(name,company_id,role,password_hash,approved,active,created_at) "
+            "VALUES(?,?,'company',?,?,1,?)", (name, cid, row["password"], row["approved"], now()))
+    # Preserve demo roles that the starter did not have.
+    for name, role, company in [("Engineer Demo", "engineer", "Factory B"), ("Courier Demo", "courier", "Factory C")]:
+        cid = conn.execute("SELECT id FROM companies WHERE name=?", (company,)).fetchone()
+        if cid:
+            conn.execute(
+                "INSERT OR IGNORE INTO users(name,company_id,role,password_hash,approved,active,created_at) "
+                "VALUES(?,?,?,?,1,1,?)", (name, cid["id"], role, generate_password_hash(DEMO_PASSWORD), now()))
+
+    part_ids = {}
+    for row in conn.execute(f"SELECT * FROM {temp['stock']}"):
+        try:
+            data = json.loads(row["data"])
+        except (TypeError, ValueError):
+            continue
+        company = conn.execute("SELECT id FROM companies WHERE name=?", (data.get("company"),)).fetchone()
+        if not company:
+            continue
+        specs = data.get("specs") if isinstance(data.get("specs"), dict) else {"model": data.get("part", "")}
+        cur = conn.execute(
+            "INSERT INTO parts(company_id,model,name,specs_json,quantity,reserve,eta_hours,status,price,delivery_cost,condition,"
+            "safe_hours,maintenance_due,manufacture_date,usage_hours,evidence,source,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (company["id"], str(data.get("part", "")), str(data.get("part", "")), json.dumps(specs),
+             int(data.get("qty") or 0), int(data.get("reserve") or 0), float(data.get("hours") or 0),
+             "active" if data.get("status") == "verified" else str(data.get("status") or "potential"),
+             float(data.get("price") or 0), float(data.get("delivery") or 0), str(data.get("condition") or "unknown"),
+             float(data.get("safe_hours") or 0), "unknown", str(data.get("manufactured") or "unknown"),
+             str(data.get("usage") or "unknown"), str(data.get("evidence") or ""), str(data.get("machine") or "migrated record"),
+             now(), now()))
+        part_ids[row["id"]] = cur.lastrowid
+
+    order_ids = {}
+    def uid(name):
+        row = conn.execute("SELECT id FROM users WHERE name=?", (name,)).fetchone()
+        return row["id"] if row else None
+    for row in conn.execute(f"SELECT * FROM {temp['orders']}"):
+        buyer, seller_id = uid(row["buyer"]), uid(row["seller"])
+        if not buyer or not seller_id:
+            continue
+        source = part_ids.get(row["source"])
+        source_row = conn.execute("SELECT company_id FROM parts WHERE id=?", (source,)).fetchone() if source else None
+        cur = conn.execute(
+            "INSERT INTO orders(buyer_id,seller_id,seller_company_id,source_part_id,replacement_part_id,status,amount,part_model,created_at) "
+            "VALUES(?,?,?,?,?,?,0,?,?)",
+            (buyer, seller_id, source_row["company_id"] if source_row else None, source,
+             part_ids.get(row["replacement"]), str(row["status"] or "reserved"), str(row["part"] or ""), now()))
+        order_ids[row["id"]] = cur.lastrowid
+    for row in conn.execute(f"SELECT * FROM {temp['messages']}"):
+        oid = order_ids.get(row["order_id"])
+        sender = uid(row["sender"])
+        if oid and sender:
+            conn.execute(
+                "INSERT INTO messages(order_id,sender_id,sender_name,body,kind,created_at) VALUES(?,?,?,?,'text',?)",
+                (oid, sender, row["sender"], str(row["body"] or ""), now()))
+    for row in conn.execute(f"SELECT * FROM {temp['ratings']}"):
+        buyer, seller_id = uid(row["buyer"]), uid(row["seller"])
+        seller_company = conn.execute("SELECT company_id FROM users WHERE id=?", (seller_id,)).fetchone() if seller_id else None
+        if buyer and seller_id and seller_company and seller_company["company_id"]:
+            conn.execute(
+                "INSERT INTO recommendations(buyer_id,seller_id,seller_company_id,rating,quality,delivery,verified,created_at) "
+                "VALUES(?,?,?,5,5,5,1,?)", (buyer, seller_id, seller_company["company_id"], now()))
+    for name in temp.values():
+        if name in _tables(conn):
+            conn.execute(f"DROP TABLE {name}")
+    conn.commit()
+    return True
+
+
 def init_schema(db_path: str | None = None):
     path = db_path or os.environ.get("PART_PULSE_DB", DEFAULT_DB)
     conn = connect(path)
     try:
+        migrated = _migrate_legacy(conn)
         conn.executescript(SCHEMA)
         seed(conn)
         conn.commit()

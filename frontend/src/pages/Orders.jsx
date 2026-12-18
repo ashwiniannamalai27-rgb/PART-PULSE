@@ -97,7 +97,7 @@ export default function Orders({ session, notify, onNavigate }) {
           <div className="detail-toolbar"><StatusPill status={detail.status} /><span className="muted">{detail.buyer} → {detail.seller}</span></div>
           <div className="action-grid">
             {isBuyer(detail) && detail.status === 'reserved' && <Button icon={Banknote} disabled={busy} onClick={() => run(() => api.post(`orders/${detail.id}/payment`, { action: 'confirm' }), 'Demo payment confirmed. No real funds moved.')}>Confirm demo payment</Button>}
-            {isSeller(detail) && ['demo paid', 'reserved'].includes(detail.status) && <Button icon={Truck} disabled={busy} onClick={() => run(async () => {
+            {isSeller(detail) && detail.status === 'demo paid' && <Button icon={Truck} disabled={busy} onClick={() => run(async () => {
               const result = await api.post(`orders/${detail.id}/shipment`, shipmentForm)
               setLastOtp(result.otp_demo || '')
               return result
@@ -110,7 +110,7 @@ export default function Orders({ session, notify, onNavigate }) {
             {['delivered', 'accepted', 'inspection failed', 'return requested'].includes(detail.status) && <Button variant="secondary" onClick={() => openChat(detail)} icon={MessageSquare}>Review chat</Button>}
           </div>
 
-          {lastOtp && <div className="banner banner-info"><strong>Demo receipt OTP:</strong> <code>{lastOtp}</code> — shown only for this local demo session.</div>}
+          {(lastOtp || detail?.shipment?.otp_demo) && <div className="banner banner-info"><strong>Demo receipt OTP:</strong> <code>{lastOtp || detail.shipment.otp_demo}</code> — shown only to the seller who assigned delivery or the assigned courier in this local demo session.</div>}
 
           <dl className="detail-grid detail-grid-four">
             <div><dt>Cost</dt><dd>{formatMoney(detail.amount)}</dd></div>
@@ -156,7 +156,7 @@ export default function Orders({ session, notify, onNavigate }) {
 
       <Modal open={Boolean(chatOrder)} title={`Order #${chatOrder?.id} chat`} onClose={() => { setChatOrder(null); if (chatTimer.current) clearInterval(chatTimer.current) }} wide>
         {chatOrder && <div className="chat-panel">
-          <div className="chat-meta"><Badge>{chatMeta.read_only ? 'read-only (delivered)' : 'active'}</Badge><span className="muted">Buyer, assigned courier and authorized seller only. No payment secrets are stored here.</span></div>
+          <div className="chat-meta"><Badge>{chatMeta.read_only ? 'read-only (delivered)' : 'active'}</Badge><span className="muted">Buyer, seller and assigned courier may write; admin review is read-only. No payment secrets are stored here.</span></div>
           <div className="chat-messages">
             {!messages.length ? <EmptyState title="No messages yet" description="Send gate instructions, ETA updates or delay notices." /> : messages.map((message) => (
               <div className={`chat-message ${message.sender_name === session?.user ? 'mine' : ''}`} key={message.id}>
@@ -166,7 +166,7 @@ export default function Orders({ session, notify, onNavigate }) {
               </div>
             ))}
           </div>
-          {!chatMeta.read_only && <form className="chat-compose" onSubmit={async (e) => {
+          {!chatMeta.read_only && session?.role !== 'admin' && <form className="chat-compose" onSubmit={async (e) => {
             e.preventDefault()
             if (!chatText.trim()) return
             const result = await run(() => api.post(`orders/${chatOrder.id}/chat`, { body: chatText, kind: 'text' }), null)
@@ -176,18 +176,20 @@ export default function Orders({ session, notify, onNavigate }) {
         </div>}
       </Modal>
 
-      <Modal open={confirmReturn} title="Request return / replanning" onClose={() => setConfirmReturn(false)}>
+      <Modal open={confirmReturn} title="Record inspection failure / replanning" onClose={() => setConfirmReturn(false)}>
         <div className="form-stack">
-          <p>Submitting a return triggers Developer 1’s automatic alternate search with the failed source excluded. No replacement order is created automatically.</p>
-          <Field label="Reason"><Select value={returnForm.reason} onChange={(e) => setReturnForm({ ...returnForm, reason: e.target.value })}>{['wrong product', 'defective', 'incompatible', 'damaged'].map((reason) => <option key={reason}>{reason}</option>)}</Select></Field>
+          <p>Recording a failed inspection creates a return and runs the alternate search with the failed source excluded. No replacement order is created automatically.</p>
+          <Field label="Reason"><Select value={returnForm.reason} onChange={(e) => setReturnForm({ ...returnForm, reason: e.target.value })}>{['incompatible', 'defective', 'wrong product', 'damaged'].map((reason) => <option key={reason}>{reason}</option>)}</Select></Field>
           <Field label="Evidence" required><Textarea rows={3} value={returnForm.evidence} onChange={(e) => setReturnForm({ ...returnForm, evidence: e.target.value })} placeholder="Describe inspection finding or attach evidence reference" /></Field>
           <div className="modal-actions"><Button variant="secondary" onClick={() => setConfirmReturn(false)}>Cancel</Button>
             <Button variant="danger" disabled={busy || !returnForm.evidence.trim()} onClick={async () => {
-              const result = await run(() => api.post(`orders/${detail?.id}/return`, returnForm), null)
-              if (result?.replan_case_id) { notify('Return recorded; alternate plans generated.'); onNavigate('returns') }
-              else notify('Return recorded.')
+              const result = await run(() => api.post(`orders/${detail?.id}/inspection`, {
+                accepted: false, reason: returnForm.reason, evidence: returnForm.evidence,
+              }), null)
+              if (result?.replan_case_id) { notify('Inspection failure recorded; alternate plans generated.'); onNavigate('returns') }
+              else notify('Inspection failure recorded.')
               setConfirmReturn(false)
-            }}>Submit return</Button></div>
+            }}>Record failure</Button></div>
         </div>
       </Modal>
 

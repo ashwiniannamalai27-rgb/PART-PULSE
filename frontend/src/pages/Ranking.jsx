@@ -14,7 +14,7 @@ export default function Ranking() {
       .catch((err) => setError(err.message)).finally(() => setLoading(false))
   }, [])
 
-  const chartData = ranking.map((item) => ({ name: item.name, rating: item.rating, quality: item.quality, delivery: item.delivery, returns: item.returns }))
+  const chartData = ranking.map((item) => ({ name: item.name, rating: item.rating, quality: item.quality, delivery: item.delivery, returns: item.return_rate }))
 
   return (
     <div className="page-stack">
@@ -41,7 +41,7 @@ export default function Ranking() {
         {!ranking.length ? <EmptyState title="No ranking data" /> : <div className="list-stack">{ranking.map((item) => (
           <div className="list-row" key={`${item.company_id}-${item.seller_id}`}>
             <div><strong>{item.name}</strong><p className="muted">{item.verified_events} verified event(s)</p></div>
-            <div className="row-right"><span>Overall {item.rating}</span><span>Quality {item.quality}</span><span>Delivery {item.delivery}</span><span>Returns {item.returns}</span></div>
+            <div className="row-right"><span>Overall {item.rating}</span><span>Quality {item.quality}</span><span>Delivery {item.delivery}</span><span>Returns {item.return_rate}</span></div>
           </div>
         ))}</div>}
       </Section>

@@ -7,6 +7,7 @@ authorization and demo integrations.
 from __future__ import annotations
 
 import csv
+import difflib
 import hashlib
 import io
 import json
@@ -21,7 +22,7 @@ from flask import Blueprint, jsonify, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
-from engine import plans as core_plans
+from engine import compatible, plans as core_plans
 from schema import connect, init_schema, now
 
 init_schema()
@@ -113,7 +114,9 @@ def engine_rows(conn):
         id=r["id"], company=company_name(conn, r["company_id"]), part=r["model"],
         qty=r["quantity"], reserve=r["reserve"], hours=r["eta_hours"] or 0,
         status="verified" if r["status"] == "active" else r["status"], price=r["price"], delivery=r["delivery_cost"],
-        consent="consent" in (r["evidence"] or "").lower() or r["status"] == "active",
+        consent=("consent" in (r["evidence"] or "").lower()
+                 or "consent" in (r["source"] or "").lower()
+                 or "consent" in str(r["specs_json"] or "").lower()),
         safe_hours=r["safe_hours"], specs=parse_json(r["specs_json"], {"model": r["model"]}),
         condition=r["condition"], manufactured=r["manufacture_date"], usage=r["usage_hours"],
         evidence=r["evidence"], machine=r["model"],
@@ -177,9 +180,33 @@ def case_access(conn, user, case_id):
     case = conn.execute("SELECT * FROM recovery_cases WHERE id=?", (case_id,)).fetchone()
     if not case:
         return None, error("Case not found", 404)
-    if user["role"] != "admin" and case["buyer_id"] != user["id"]:
+    if user["role"] in {"admin", "engineer"} or case["buyer_id"] == user["id"]:
+        return case, None
+    involved = conn.execute(
+        "SELECT 1 FROM recovery_plans p LEFT JOIN parts s ON s.id=p.source_part_id "
+        "LEFT JOIN parts r ON r.id=p.replacement_part_id WHERE p.case_id=? "
+        "AND (s.company_id=? OR r.company_id=?) LIMIT 1",
+        (case_id, user["company_id"], user["company_id"])).fetchone()
+    if not involved:
         return None, error("Forbidden", 403)
     return case, None
+
+
+def plan_actor_roles(conn, user, plan, case):
+    roles = set()
+    if user["role"] == "admin":
+        roles.update({"admin", "engineer"})
+    if user["role"] == "engineer":
+        roles.add("engineer")
+    if user["id"] == case["buyer_id"]:
+        roles.add("buyer")
+    source = conn.execute("SELECT company_id FROM parts WHERE id=?", (plan["source_part_id"],)).fetchone()
+    replacement = conn.execute("SELECT company_id FROM parts WHERE id=?", (plan["replacement_part_id"],)).fetchone() if plan["replacement_part_id"] else None
+    if source and user["company_id"] and source["company_id"] == user["company_id"]:
+        roles.add("donor")
+    if replacement and user["company_id"] and replacement["company_id"] == user["company_id"]:
+        roles.add("replacement")
+    return roles
 
 
 def order_access(conn, user, order_id):
@@ -271,7 +298,9 @@ def login_company():
 @auth
 def me(conn, user):
     company = company_for_user(conn, user)
-    return jsonify(user=user["name"], role=user["role"], company=as_dict(company))
+    return jsonify(user=user["name"], role=user["role"],
+                   company=company["name"] if company else "Platform",
+                   company_profile=as_dict(company))
 
 
 @api.post("/auth/logout")
@@ -394,7 +423,15 @@ def order_view(conn, row, user=None):
     buyer = conn.execute("SELECT name FROM users WHERE id=?", (row["buyer_id"],)).fetchone()
     out["seller"] = seller["name"] if seller else "unknown"
     out["buyer"] = buyer["name"] if buyer else "unknown"
-    out["shipment"] = as_dict(conn.execute("SELECT * FROM shipments WHERE order_id=? ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone())
+    shipment = conn.execute("SELECT * FROM shipments WHERE order_id=? ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
+    if shipment:
+        clean = as_dict(shipment)
+        clean.pop("otp_hash", None)
+        if not user or clean.get("courier_id") != user["id"]:
+            clean.pop("otp_demo", None)
+        out["shipment"] = clean
+    else:
+        out["shipment"] = None
     out["payments"] = [as_dict(r) for r in conn.execute("SELECT * FROM payments WHERE order_id=?", (row["id"],))]
     out["rating"] = as_dict(conn.execute("SELECT * FROM recommendations WHERE order_id=?", (row["id"],)).fetchone())
     return out
@@ -683,11 +720,24 @@ def review_import_row(conn, user, row_id):
 
 
 # --- Catalogue, passport and identification ------------------------------
-def passport(row, conn):
+PASSPORT_FIELDS = (
+    "id", "model", "name", "specs", "condition", "manufacture_date", "usage_hours",
+    "price", "delivery_cost", "eta_hours", "return_terms", "evidence", "source", "status",
+)
+
+
+def public_passport_fields(row):
+    """Only approved passport fields; never expose private stock counts or reserves."""
     item = row_part(row)
+    public = {key: item.get(key) for key in PASSPORT_FIELDS}
+    public["unknown_fields"] = [key for key in PASSPORT_FIELDS[3:] if public.get(key) in ("", "unknown", None, {})]
+    return public
+
+
+def passport(row, conn):
+    item = public_passport_fields(row)
     item["company"] = public_company(conn, row["company_id"])
     item["product_identifier"] = f"PP-{row['id']:06d}"
-    item["unknown_fields"] = [k for k in ["manufacture_date", "usage_hours", "maintenance_due"] if item.get(k) in ("", "unknown", None)]
     return item
 
 
@@ -703,17 +753,20 @@ def catalogue(conn, user):
             params.append(f"%{value.lower()}%")
     if request.args.get("available") == "1":
         sql += " AND p.quantity > p.reserve"
-    if request.args.get("min_price"):
-        sql += " AND p.price >= ?"
-        params.append(float(request.args["min_price"]))
-    if request.args.get("max_price"):
-        sql += " AND p.price <= ?"
-        params.append(float(request.args["max_price"]))
+    try:
+        if request.args.get("min_price"):
+            sql += " AND p.price >= ?"
+            params.append(float(request.args["min_price"]))
+        if request.args.get("max_price"):
+            sql += " AND p.price <= ?"
+            params.append(float(request.args["max_price"]))
+    except (TypeError, ValueError):
+        return error("Price filters must be numbers")
     if request.args.get("machine"):
         sql += " AND LOWER(p.name) LIKE ?"
         params.append(f"%{request.args['machine'].lower()}%")
     rows = conn.execute(sql + " ORDER BY p.id DESC LIMIT 100", params).fetchall()
-    return jsonify(parts=[dict(row_part(r), company_name=r["company_name"]) for r in rows])
+    return jsonify(parts=[dict(public_passport_fields(r), company_name=r["company_name"]) for r in rows])
 
 
 @api.get("/parts/<int:part_id>/passport")
@@ -745,9 +798,19 @@ def identify(conn, user):
     if not text:
         return error("Provide identification text or an OCR image")
     candidates = []
-    for row in conn.execute("SELECT DISTINCT model FROM parts WHERE status IN ('active','verified','potential')"):
-        if row["model"].lower() in text.lower():
-            candidates.append(row["model"])
+    models = [r["model"] for r in conn.execute("SELECT DISTINCT model FROM parts WHERE status IN ('active','verified','potential')")]
+    lowered = text.lower()
+    for model in models:
+        if model.lower() in lowered:
+            candidates.append(model)
+    # Conservative fuzzy candidates: only stored model names can ever be returned.
+    tokens = {t for t in re.findall(r"[A-Za-z0-9_-]{4,}", text.upper())}
+    for token in tokens:
+        close = difflib.get_close_matches(token, [m.upper() for m in models], n=1, cutoff=0.8)
+        if close:
+            model = next(m for m in models if m.upper() == close[0])
+            if model not in candidates:
+                candidates.append(model)
     result = []
     for model in candidates:
         options = core_plans(engine_rows(conn), model, user["name"], 0)
@@ -757,6 +820,25 @@ def identify(conn, user):
 
 
 # --- Emergency recovery and rescue chain --------------------------------
+@api.get("/recovery/cases")
+@auth
+def list_cases(conn, user):
+    if user["role"] in {"admin", "engineer"}:
+        rows = conn.execute(
+            "SELECT c.*,u.name AS buyer,COALESCE(co.name,'Platform') AS company_name FROM recovery_cases c "
+            "JOIN users u ON u.id=c.buyer_id LEFT JOIN companies co ON co.id=u.company_id "
+            "ORDER BY c.id DESC LIMIT 100")
+    else:
+        rows = conn.execute(
+            "SELECT DISTINCT c.*,u.name AS buyer,COALESCE(co.name,'Platform') AS company_name FROM recovery_cases c "
+            "JOIN users u ON u.id=c.buyer_id LEFT JOIN companies co ON co.id=u.company_id "
+            "LEFT JOIN recovery_plans p ON p.case_id=c.id LEFT JOIN parts s ON s.id=p.source_part_id "
+            "LEFT JOIN parts r ON r.id=p.replacement_part_id "
+            "WHERE c.buyer_id=? OR s.company_id=? OR r.company_id=? ORDER BY c.id DESC LIMIT 100",
+            (user["id"], user["company_id"], user["company_id"]))
+    return jsonify(cases=[as_dict(r) for r in rows])
+
+
 @api.post("/recovery/cases")
 @auth
 @roles("company", "engineer")
@@ -788,15 +870,37 @@ def search_case(conn, user, case_id):
     case, problem = case_access(conn, user, case_id)
     if problem:
         return problem
-    excluded = [int(x) for x in body().get("excluded", []) if str(x).isdigit()]
-    result = core_plans(engine_rows(conn), case["part_model"], user["name"], case["downtime_rate"], excluded)
-    saved = save_plan_results(conn, case_id, result)
-    conn.execute("UPDATE recovery_cases SET status='plans proposed' WHERE id=?", (case_id,))
-    log(conn, user, "recovery plans generated", "recovery_cases", case_id, f"{len(saved)} plans")
+    raw_excluded = body().get("excluded", [])
+    excluded = [int(x) for x in raw_excluded if str(x).isdigit()] if isinstance(raw_excluded, list) else []
+    buyer_name = conn.execute("SELECT name FROM users WHERE id=?", (case["buyer_id"],)).fetchone()["name"]
+    result = core_plans(engine_rows(conn), case["part_model"], buyer_name, case["downtime_rate"], excluded)
+    required = parse_json(case["required_specs_json"], {"model": case["part_model"]})
+    admissible, blocked = [], []
+    for plan in result.get("plans", []):
+        problems = []
+        for label, part_id in (("source", plan.get("source")), ("replacement", plan.get("replacement"))):
+            if not part_id:
+                continue
+            part = conn.execute("SELECT specs_json FROM parts WHERE id=?", (part_id,)).fetchone()
+            check = compatible(required, parse_json(part["specs_json"], {}) if part else {})
+            if check["mismatch"]:
+                problems.append(f"{label} spec mismatch: {', '.join(check['mismatch'])}")
+            if check["unknown"]:
+                problems.append(f"{label} mandatory spec unresolved: {', '.join(check['unknown'])}")
+        if problems:
+            blocked.append(dict(plan, reasons=problems))
+        else:
+            admissible.append(plan)
+    saved = save_plan_results(conn, case_id, {"plans": admissible})
+    conn.execute("UPDATE recovery_cases SET status=? WHERE id=?",
+                 ("plans proposed" if saved else "no safe plan", case_id))
+    log(conn, user, "recovery plans generated", "recovery_cases", case_id, f"{len(saved)} admissible plans")
     conn.commit()
-    return jsonify(plans=saved, hidden=safe_hidden(result.get("hidden", []), conn),
-                   note="Potential sources are not available until confirmation, inspection, compatibility and owner approval.",
-                   pending="Core optimization/donor-protection endpoints are owned by Developer 1" if not saved else None)
+    note = ("No safe confirmed plan: no verified source satisfies the stored mandatory specs and donor constraints."
+            if not saved else
+            "Potential sources are not available until confirmation, inspection, compatibility and owner approval.")
+    return jsonify(plans=saved, hidden=safe_hidden(result.get("hidden", []), conn), blocked=blocked,
+                   note=note, pending="Core optimization/donor-protection endpoints are owned by Developer 1" if not saved else None)
 
 
 @api.get("/recovery/cases/<int:case_id>/plans")
@@ -820,15 +924,18 @@ def approve_plan(conn, user, plan_id):
     plan = conn.execute("SELECT * FROM recovery_plans WHERE id=?", (plan_id,)).fetchone()
     if not plan:
         return error("Plan not found", 404)
-    case = conn.execute("SELECT * FROM recovery_cases WHERE id=?", (plan["case_id"],)).fetchone()
-    if user["role"] != "admin" and case["buyer_id"] != user["id"]:
-        return error("Forbidden", 403)
-    role = str(d.get("role", user["role"]))
+    case, problem = case_access(conn, user, plan["case_id"])
+    if problem:
+        return problem
+    allowed_roles = plan_actor_roles(conn, user, plan, case)
+    role = str(d.get("role", "buyer" if user["id"] == case["buyer_id"] else user["role"]))
+    if role not in allowed_roles:
+        return error(f"Not authorized to record a {role} approval", 403)
     conn.execute("INSERT INTO approvals(plan_id,company_id,role,decision,actor_id,note,created_at) VALUES(?,?,?,?,?,?,?)",
-                 (plan_id, user["company_id"], role, decision, user["id"], str(d.get("note", "")), now()))
-    log(conn, user, f"plan {decision}", "recovery_plans", plan_id)
+                 (plan_id, user["company_id"], role, decision, user["id"], str(d.get("note", ""))[:500], now()))
+    log(conn, user, f"plan {decision} recorded as {role}", "recovery_plans", plan_id)
     conn.commit()
-    return jsonify(ok=True)
+    return jsonify(ok=True, role=role, allowed_roles=sorted(allowed_roles))
 
 
 def visually_safe_chain(conn, plan):
@@ -837,6 +944,14 @@ def visually_safe_chain(conn, plan):
     replacement = conn.execute("SELECT * FROM parts WHERE id=?", (plan["replacement_part_id"],)).fetchone() if plan["replacement_part_id"] else None
     approvals = [as_dict(r) for r in conn.execute("SELECT * FROM approvals WHERE plan_id=?", (plan["id"],))]
     reservations = [as_dict(r) for r in conn.execute("SELECT * FROM reservations WHERE plan_id=?", (plan["id"],))]
+    approved_roles = sorted({a["role"] for a in approvals if a["decision"] == "approve"})
+    reserved = bool(reservations and reservations[-1]["status"] == "active")
+    if source and part_has_consent(source) and reserved:
+        donor_protection = "owner consent recorded; reserve checked; stock reserved"
+    elif source and part_has_consent(source):
+        donor_protection = "owner consent recorded; awaiting reservation"
+    else:
+        donor_protection = "owner consent not recorded — do not reserve"
     return dict(
         plan_id=plan["id"], kind=plan["kind"],
         requesting_factory=public_company(conn, conn.execute(
@@ -845,8 +960,8 @@ def visually_safe_chain(conn, plan):
         replacement_supplier=public_company(conn, replacement["company_id"]) if replacement else None,
         movement=[public_company(conn, r["company_id"]) for r in [source, replacement] if r],
         reservation_status=reservations[-1]["status"] if reservations else "not reserved",
-        approval_status="approved" if any(a["decision"] == "approve" for a in approvals) else "pending",
-        donor_protection_status="donor reserve respected by engine" if source else "unknown",
+        approval_status="approved: " + ", ".join(approved_roles) if approved_roles else "pending",
+        donor_protection_status=donor_protection,
         delivery_eta_hours=plan["hours"], total_estimated_cost=plan["cost"],
         note="Visualization uses stored recovery plan data only.",
     )
@@ -868,7 +983,10 @@ def discovery_requests(conn, user):
     if request.method == "POST":
         d = body()
         model = str(d.get("part_model", "")).strip()
-        source_id = int(d.get("source_company_id", 0) or 0)
+        try:
+            source_id = int(d.get("source_company_id", 0) or 0)
+        except (TypeError, ValueError):
+            return error("source_company_id must be a number")
         if not model or not source_id:
             return error("part_model and source_company_id are required")
         source = conn.execute("SELECT id FROM companies WHERE id=?", (source_id,)).fetchone()
@@ -905,38 +1023,75 @@ def respond_discovery(conn, user, request_id):
         return error("Discovery request not found", 404)
     if row["source_company_id"] != user["company_id"]:
         return error("Only the source company may respond", 403)
+    evidence = str(d.get("evidence", "")).strip()
+    if response in {"available", "needs check"} and not evidence:
+        return error("Evidence is required for an availability or inspection response")
     conn.execute("UPDATE discovery_requests SET response=?,evidence=?,status=?,created_at=created_at WHERE id=?",
-                 (response, str(d.get("evidence", "")), "responded", request_id))
+                 (response, evidence, "responded", request_id))
     log(conn, user, "discovery responded", "discovery_requests", request_id, response)
     conn.commit()
     return jsonify(ok=True)
 
 
+def part_has_consent(row):
+    item = dict(row) if isinstance(row, sqlite3.Row) else row
+    text = " ".join(str(item.get(key) or "") for key in ("evidence", "source", "specs_json")).lower()
+    return "consent" in text or "permission" in text
+
+
+def reservation_available(conn, part, plan_id, allow_last_spare):
+    held = conn.execute(
+        "SELECT COALESCE(SUM(quantity),0) n FROM reservations WHERE part_id=? AND status='active' AND plan_id<>? "
+        "AND (expires_at='' OR expires_at>?)", (part["id"], plan_id, now())).fetchone()["n"]
+    remaining = part["quantity"] - held
+    if allow_last_spare:
+        return remaining >= 1
+    return remaining - 1 >= part["reserve"]
+
+
 @api.post("/plans/<int:plan_id>/reserve")
 @auth
 def reserve_plan(conn, user, plan_id):
-    d = body()
     plan = conn.execute("SELECT * FROM recovery_plans WHERE id=?", (plan_id,)).fetchone()
     if not plan:
         return error("Plan not found", 404)
-    case = conn.execute("SELECT * FROM recovery_cases WHERE id=?", (plan["case_id"],)).fetchone()
-    if user["role"] != "admin" and case["buyer_id"] != user["id"]:
-        return error("Forbidden", 403)
-    approvals = conn.execute("SELECT role,decision FROM approvals WHERE plan_id=?", (plan_id,)).fetchall()
-    if not any(a["decision"] == "approve" for a in approvals):
-        return error("Engineer approval required before reservation", 400)
+    case, problem = case_access(conn, user, plan["case_id"])
+    if problem:
+        return problem
+    if plan["status"] in {"ordered", "cancelled"}:
+        return error("Plan is no longer reservable", 409)
+    approvals = [as_dict(a) for a in conn.execute(
+        "SELECT role,company_id,decision FROM approvals WHERE plan_id=? AND decision='approve'", (plan_id,))]
+    missing = []
+    if not any(a["role"] == "engineer" for a in approvals):
+        missing.append("engineer approval")
+    source = conn.execute("SELECT * FROM parts WHERE id=?", (plan["source_part_id"],)).fetchone()
+    replacement = conn.execute("SELECT * FROM parts WHERE id=?", (plan["replacement_part_id"],)).fetchone() if plan["replacement_part_id"] else None
+    if replacement:
+        if not any(a["role"] == "donor" and a["company_id"] == source["company_id"] for a in approvals):
+            missing.append("donor-company approval")
+        if not any(a["role"] == "replacement" and a["company_id"] == replacement["company_id"] for a in approvals):
+            missing.append("replacement-company approval")
+    if missing:
+        return error("Required before reservation: " + ", ".join(missing), 400)
     try:
         conn.execute("BEGIN IMMEDIATE")
-        ids = [pid for pid in (plan["source_part_id"], plan["replacement_part_id"]) if pid]
-        for pid in ids:
-            part = conn.execute("SELECT * FROM parts WHERE id=? AND status IN ('active','verified')", (pid,)).fetchone()
-            if not part or part["quantity"] - 1 < part["reserve"]:
+        pairs = [(source, bool(replacement) and part_has_consent(source))]
+        if replacement:
+            pairs.append((replacement, False))
+        for part, allow_last_spare in pairs:
+            if not part or part["status"] not in {"active", "verified"}:
+                conn.rollback()
+                return error("Stock no longer available", 409)
+            if not reservation_available(conn, part, plan_id, allow_last_spare):
                 conn.rollback()
                 return error("Stock no longer available or reserve would be violated", 409)
-            exists = conn.execute("SELECT 1 FROM reservations WHERE plan_id=? AND part_id=? AND status='active'", (plan_id, pid)).fetchone()
+            exists = conn.execute(
+                "SELECT 1 FROM reservations WHERE plan_id=? AND part_id=? AND status='active'", (plan_id, part["id"])).fetchone()
             if not exists:
-                conn.execute("INSERT INTO reservations(plan_id,part_id,quantity,expires_at,status,created_at) VALUES(?,?,?,?, 'active',?)",
-                             (plan_id, pid, 1, (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds"), now()))
+                conn.execute(
+                    "INSERT INTO reservations(plan_id,part_id,quantity,expires_at,status,created_at) VALUES(?,?,?,?,'active',?)",
+                    (plan_id, part["id"], 1, (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds"), now()))
         conn.execute("UPDATE recovery_plans SET status='reserved' WHERE id=?", (plan_id,))
         log(conn, user, "plan reserved", "recovery_plans", plan_id, "reserve protected")
         conn.commit()
@@ -952,12 +1107,19 @@ def cancel_plan(conn, user, plan_id):
     plan = conn.execute("SELECT * FROM recovery_plans WHERE id=?", (plan_id,)).fetchone()
     if not plan:
         return error("Plan not found", 404)
-    case = conn.execute("SELECT * FROM recovery_cases WHERE id=?", (plan["case_id"],)).fetchone()
-    if user["role"] != "admin" and case["buyer_id"] != user["id"]:
-        return error("Forbidden", 403)
-    active = conn.execute("SELECT 1 FROM orders WHERE plan_id=? AND status NOT IN ('cancelled','rejected')", (plan_id,)).fetchone()
-    if active:
-        return error("Cannot cancel: an order is already linked to this plan", 409)
+    _, problem = case_access(conn, user, plan["case_id"])
+    if problem:
+        return problem
+    linked_orders = list(conn.execute("SELECT id,linked_order_id,status FROM orders WHERE plan_id=?", (plan_id,)))
+    in_flight = [o for o in linked_orders if o["status"] not in {"cancelled", "rejected", "reserved", "demo paid"}]
+    if in_flight:
+        return error("Cannot cancel: delivery is already in progress for an order on this plan", 409)
+    for order in linked_orders:
+        if order["status"] in {"reserved", "demo paid"}:
+            ids = [order["id"]] + ([order["linked_order_id"]] if order["linked_order_id"] else [])
+            conn.execute(f"UPDATE orders SET status='cancelled' WHERE id IN ({','.join('?' for _ in ids)})", ids)
+            conn.execute(f"UPDATE payments SET status='cancelled' WHERE order_id IN ({','.join('?' for _ in ids)}) "
+                         "AND status IN ('initiated','confirmed')", ids)
     conn.execute("UPDATE reservations SET status='released' WHERE plan_id=? AND status='active'", (plan_id,))
     conn.execute("UPDATE recovery_plans SET status='cancelled' WHERE id=?", (plan_id,))
     log(conn, user, "plan cancelled", "recovery_plans", plan_id)
@@ -970,7 +1132,10 @@ def cancel_plan(conn, user, plan_id):
 @auth
 def create_order(conn, user):
     d = body()
-    plan_id = int(d.get("plan_id", 0) or 0)
+    try:
+        plan_id = int(d.get("plan_id", 0) or 0)
+    except (TypeError, ValueError):
+        return error("plan_id must be a number")
     plan = conn.execute("SELECT * FROM recovery_plans WHERE id=?", (plan_id,)).fetchone()
     if not plan:
         return error("Plan not found", 404)
@@ -979,34 +1144,70 @@ def create_order(conn, user):
         return error("Forbidden", 403)
     if plan["status"] != "reserved":
         return error("Plan must be approved and reserved before ordering", 409)
-    if not d.get("engineer_approved"):
-        return error("Engineer approval required", 400)
+    approvals = [as_dict(a) for a in conn.execute(
+        "SELECT role,company_id,decision FROM approvals WHERE plan_id=? AND decision='approve'", (plan_id,))]
+    if not any(a["role"] == "engineer" for a in approvals):
+        return error("Recorded engineer approval is required before ordering", 400)
     source = conn.execute("SELECT * FROM parts WHERE id=?", (plan["source_part_id"],)).fetchone()
+    replacement = conn.execute("SELECT * FROM parts WHERE id=?", (plan["replacement_part_id"],)).fetchone() if plan["replacement_part_id"] else None
     if not source:
         return error("Source part not found", 404)
+    if replacement:
+        if not any(a["role"] == "donor" and a["company_id"] == source["company_id"] for a in approvals):
+            return error("Donor-company approval is required for a rescue chain", 400)
+        if not any(a["role"] == "replacement" and a["company_id"] == replacement["company_id"] for a in approvals):
+            return error("Replacement-company approval is required for a rescue chain", 400)
+    seller = conn.execute(
+        "SELECT id FROM users WHERE company_id=? AND role='company' AND approved=1 AND active=1 LIMIT 1",
+        (source["company_id"],)).fetchone()
+    if not seller:
+        return error("Seller account not found", 409)
+    donor_buyer = repl_seller = None
+    if replacement:
+        donor_buyer = conn.execute(
+            "SELECT id FROM users WHERE company_id=? AND role='company' AND approved=1 AND active=1 LIMIT 1",
+            (source["company_id"],)).fetchone()
+        repl_seller = conn.execute(
+            "SELECT id FROM users WHERE company_id=? AND role='company' AND approved=1 AND active=1 LIMIT 1",
+            (replacement["company_id"],)).fetchone()
+        if not donor_buyer or not repl_seller:
+            return error("Chain buyer or replacement seller account not found", 409)
     try:
         conn.execute("BEGIN IMMEDIATE")
-        # Atomic deduction only after reservation and approvals.
-        conn.execute("UPDATE parts SET quantity=quantity-1,updated_at=? WHERE id=? AND quantity>reserve", (now(), source["id"]))
-        if conn.total_changes == 0:
+        # Atomic deduction only after reservation and recorded approvals.
+        if replacement and part_has_consent(source):
+            # Last spare is releasable only with recorded owner consent and a
+            # reserved replacement en route to the donor.
+            source_update = conn.execute(
+                "UPDATE parts SET quantity=quantity-1,updated_at=? WHERE id=? AND quantity>=reserve AND reserve>0",
+                (now(), source["id"]))
+        else:
+            source_update = conn.execute(
+                "UPDATE parts SET quantity=quantity-1,updated_at=? WHERE id=? AND quantity>reserve", (now(), source["id"]))
+        if source_update.rowcount != 1:
             conn.rollback()
             return error("Stock no longer available", 409)
-        if plan["replacement_part_id"]:
-            conn.execute("UPDATE parts SET quantity=quantity-1,updated_at=? WHERE id=? AND quantity>reserve",
-                         (now(), plan["replacement_part_id"]))
-        seller = conn.execute("SELECT id FROM users WHERE company_id=? AND role='company' LIMIT 1", (source["company_id"],)).fetchone()
-        if not seller:
-            conn.rollback()
-            return error("Seller account not found", 409)
+        if replacement:
+            replacement_update = conn.execute(
+                "UPDATE parts SET quantity=quantity-1,updated_at=? WHERE id=? AND quantity>reserve",
+                (now(), replacement["id"]))
+            if replacement_update.rowcount != 1:
+                conn.rollback()
+                return error("Replacement stock no longer available", 409)
         linked = None
-        if plan["replacement_part_id"]:
+        if replacement:
+            # Donor B replenishes from supplier C: B is the buyer, C is the seller.
             cur2 = conn.execute(
-                "INSERT INTO orders(plan_id,case_id,buyer_id,seller_id,seller_company_id,source_part_id,status,amount,part_model,linked_order_id,created_at) "
-                "VALUES(?,?,?,?,?,?,'reserved',?,?,NULL,?)",
-                (None, case["id"], seller["id"], seller["id"], source["company_id"], plan["replacement_part_id"],
-                 0, source["model"], now()),
+                "INSERT INTO orders(plan_id,case_id,buyer_id,seller_id,seller_company_id,source_part_id,status,amount,"
+                "part_model,engineering_approved,created_at) VALUES(NULL,?,?,?,?,?,'reserved',?,?,1,?)",
+                (case["id"], donor_buyer["id"], repl_seller["id"], replacement["company_id"], replacement["id"],
+                 replacement["price"], replacement["model"], now()),
             )
             linked = cur2.lastrowid
+            conn.execute(
+                "INSERT INTO payments(order_id,amount,status,demo_reference,kind,created_at) VALUES(?,?,'initiated',?,'charge',?)",
+                (linked, replacement["price"], "DEMO-" + secrets.token_hex(4).upper(), now()),
+            )
         cur = conn.execute(
             "INSERT INTO orders(plan_id,case_id,buyer_id,seller_id,seller_company_id,source_part_id,replacement_part_id,linked_order_id,"
             "status,amount,part_model,engineering_approved,created_at) VALUES(?,?,?,?,?,?,?,?,'reserved',?,?,1,?)",
@@ -1016,7 +1217,7 @@ def create_order(conn, user):
         conn.execute("INSERT INTO payments(order_id,amount,status,demo_reference,kind,created_at) VALUES(?,?,'initiated',?,'charge',?)",
                      (cur.lastrowid, plan["cost"], "DEMO-" + secrets.token_hex(4).upper(), now()))
         conn.execute("UPDATE recovery_plans SET status='ordered' WHERE id=?", (plan_id,))
-        log(conn, user, "order created", "orders", cur.lastrowid)
+        log(conn, user, "order created", "orders", cur.lastrowid, f"linked replenishment order {linked or 'none'}")
         conn.commit()
         return jsonify(id=cur.lastrowid, linked_order_id=linked, demo=DEMO_LABEL), 201
     except sqlite3.Error as exc:
@@ -1029,6 +1230,10 @@ def create_order(conn, user):
 def list_orders(conn, user):
     if user["role"] == "admin":
         rows = conn.execute("SELECT * FROM orders ORDER BY id DESC LIMIT 100")
+    elif user["role"] == "courier":
+        rows = conn.execute(
+            "SELECT DISTINCT o.* FROM orders o JOIN shipments s ON s.order_id=o.id "
+            "WHERE s.courier_id=? ORDER BY o.id DESC", (user["id"],))
     else:
         rows = conn.execute("SELECT * FROM orders WHERE buyer_id=? OR seller_id=? ORDER BY id DESC", (user["id"], user["id"]))
     return jsonify(orders=[order_view(conn, r, user) for r in rows])
@@ -1086,11 +1291,15 @@ def assign_shipment(conn, user, order_id):
         return problem
     if user["id"] != order["seller_id"] and user["role"] != "admin":
         return error("Only the seller may assign delivery", 403)
+    if order["status"] != "demo paid":
+        return error("Demo payment must be confirmed before shipment", 409)
     d = body()
     courier_name = str(d.get("courier_name", "")).strip()
     if not courier_name:
         return error("Seller-assigned delivery person is required")
-    courier = conn.execute("SELECT * FROM users WHERE name=? AND active=1", (courier_name,)).fetchone()
+    courier = conn.execute("SELECT * FROM users WHERE name=? AND active=1 AND role='courier'", (courier_name,)).fetchone()
+    if not courier:
+        return error("Delivery person must be an active courier account")
     try:
         charges = max(0, float(d.get("charges", 0)))
     except (TypeError, ValueError):
@@ -1124,8 +1333,8 @@ def add_tracking(conn, user, order_id):
     if user["id"] not in (order["seller_id"], shipment["courier_id"]) and user["role"] != "admin":
         return error("Only seller, assigned courier or admin may update tracking", 403)
     status = str(body().get("status", ""))
-    if status not in {"packed", "in transit", "delayed", "arrived", "delivered"}:
-        return error("Invalid tracking status")
+    if status not in {"packed", "in transit", "delayed", "arrived"}:
+        return error("Invalid tracking status; delivery requires buyer OTP confirmation")
     conn.execute("INSERT INTO tracking_events(shipment_id,status,detail,created_at) VALUES(?,?,?,?)",
                  (shipment["id"], status, str(body().get("detail", "")), now()))
     conn.execute("UPDATE shipments SET status=? WHERE id=?", (status, shipment["id"]))
@@ -1173,6 +1382,28 @@ def confirm_receipt(conn, user, order_id):
     return jsonify(ok=True)
 
 
+def create_replan(conn, order, return_id=None):
+    """Create a fresh case with the failed source excluded; never auto-order."""
+    if not order["case_id"]:
+        return None, 0
+    case = conn.execute("SELECT * FROM recovery_cases WHERE id=?", (order["case_id"],)).fetchone()
+    if not case:
+        return None, 0
+    buyer = conn.execute("SELECT name FROM users WHERE id=?", (case["buyer_id"],)).fetchone()
+    result = core_plans(engine_rows(conn), case["part_model"], buyer["name"], case["downtime_rate"],
+                        [p for p in (order["source_part_id"],) if p])
+    cur = conn.execute(
+        "INSERT INTO recovery_cases(buyer_id,part_model,required_specs_json,machine_model,quantity,location,urgency,downtime_rate,status,created_at) "
+        "VALUES(?,?,?,?,?,?,?,?,'replan',?)",
+        (case["buyer_id"], case["part_model"], case["required_specs_json"], case["machine_model"], case["quantity"],
+         case["location"], case["urgency"], case["downtime_rate"], now()),
+    )
+    saved = save_plan_results(conn, cur.lastrowid, result)
+    if return_id:
+        conn.execute("UPDATE returns SET replan_case_id=? WHERE id=?", (cur.lastrowid, return_id))
+    return cur.lastrowid, len(saved)
+
+
 @api.post("/orders/<int:order_id>/inspection")
 @auth
 def buyer_inspection(conn, user, order_id):
@@ -1186,27 +1417,36 @@ def buyer_inspection(conn, user, order_id):
     d = body()
     accepted = bool(d.get("accepted"))
     if accepted:
+        try:
+            rating = int(d.get("rating", 0) or 0)
+        except (TypeError, ValueError):
+            return error("Rating must be a number")
+        if not 1 <= rating <= 5:
+            return error("Rating must be between 1 and 5")
         conn.execute("UPDATE orders SET status='accepted' WHERE id=?", (order_id,))
         conn.execute("UPDATE payments SET status='settled' WHERE order_id=? AND status='confirmed'", (order_id,))
-        rating = int(d.get("rating", 0) or 0)
-        if 1 <= rating <= 5:
-            conn.execute(
-                "INSERT INTO recommendations(buyer_id,seller_id,seller_company_id,order_id,rating,quality,delivery,returns,verified,created_at) "
-                "VALUES(?,?,?,?,?,?,?,0,1,?)",
-                (order["buyer_id"], order["seller_id"], order["seller_company_id"], order_id, rating,
-                 min(5, rating), min(5, rating), now()),
-            )
-        log(conn, user, "order accepted", "orders", order_id, "Demo settlement triggered after acceptance")
-    else:
-        conn.execute("UPDATE orders SET status='inspection failed' WHERE id=?", (order_id,))
         conn.execute(
-            "INSERT INTO returns(order_id,requester_id,reason,evidence,status,refund_status,pickup_status,created_at) "
-            "VALUES(?,?,?,?,'requested','under review','not scheduled',?)",
-            (order_id, user["id"], str(d.get("reason", "inspection failed")), str(d.get("evidence", "")), now()),
+            "INSERT INTO recommendations(buyer_id,seller_id,seller_company_id,order_id,rating,quality,delivery,returns,verified,created_at) "
+            "VALUES(?,?,?,?,?,?,?,0,1,?)",
+            (order["buyer_id"], order["seller_id"], order["seller_company_id"], order_id, rating,
+             min(5, rating), min(5, rating), now()),
         )
-        log(conn, user, "inspection failed", "orders", order_id)
+        log(conn, user, "order accepted", "orders", order_id, "Demo settlement triggered after acceptance")
+        conn.commit()
+        return jsonify(ok=True, accepted=True)
+    if conn.execute("SELECT 1 FROM returns WHERE order_id=?", (order_id,)).fetchone():
+        return error("A return already exists for this order", 409)
+    cur = conn.execute(
+        "INSERT INTO returns(order_id,requester_id,reason,evidence,status,refund_status,pickup_status,created_at) "
+        "VALUES(?,?,?,?,'requested','under review','not scheduled',?)",
+        (order_id, order["buyer_id"], str(d.get("reason", "inspection failed")), str(d.get("evidence", "")), now()),
+    )
+    replan_id, count = create_replan(conn, order, cur.lastrowid)
+    conn.execute("UPDATE orders SET status='inspection failed' WHERE id=?", (order_id,))
+    log(conn, user, "inspection failed", "orders", order_id, f"automatic replan case {replan_id}, {count} alternatives")
     conn.commit()
-    return jsonify(ok=True, accepted=accepted)
+    return jsonify(ok=True, accepted=False, replan_case_id=replan_id,
+                   note="Return recorded and alternate search rerun; no replacement order created automatically.")
 
 
 @api.route("/orders/<int:order_id>/chat", methods=["GET", "POST"])
@@ -1237,7 +1477,8 @@ def order_chat(conn, user, order_id):
         log(conn, user, "chat message sent", "orders", order_id)
         conn.commit()
     rows = conn.execute("SELECT * FROM messages WHERE order_id=? ORDER BY id", (order_id,)).fetchall()
-    return jsonify(messages=[as_dict(r) for r in rows], read_only=order["status"] in {"delivered", "accepted", "inspection failed"},
+    return jsonify(messages=[as_dict(r) for r in rows],
+                   read_only=order["status"] in {"delivered", "accepted", "inspection failed", "return requested", "cancelled"},
                    allowed=bool(is_participant), demo=DEMO_LABEL)
 
 
@@ -1249,39 +1490,29 @@ def request_return(conn, user, order_id):
         return problem
     if user["id"] != order["buyer_id"] and user["role"] != "admin":
         return error("Only the buyer may request a return", 403)
+    if order["status"] not in {"delivered", "accepted", "inspection failed"}:
+        return error("Receipt or inspection must precede a return", 409)
+    if conn.execute("SELECT 1 FROM returns WHERE order_id=?", (order_id,)).fetchone():
+        return error("A return already exists for this order", 409)
     d = body()
     reason = str(d.get("reason", ""))
-    if reason not in {"wrong product", "defective", "incompatible", "damaged"}:
+    if reason not in {"wrong product", "defective", "incompatible", "damaged", "inspection failed"}:
         return error("Reason must be wrong product, defective, incompatible or damaged")
-    if not str(d.get("evidence", "")).strip():
+    evidence = str(d.get("evidence", "")).strip()
+    if not evidence:
         return error("Return evidence is required")
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO returns(order_id,requester_id,reason,evidence,status,refund_status,pickup_status,created_at) "
         "VALUES(?,?,?,?,'requested','under review','not scheduled',?)",
-        (order_id, user["id"], reason, str(d["evidence"]), now()),
+        (order_id, order["buyer_id"], reason, evidence, now()),
     )
     conn.execute("UPDATE orders SET status='return requested' WHERE id=?", (order_id,))
-    # Automatic alternate search excluding the failed source; no automatic purchase.
-    case_id = order["case_id"]
-    replan_id = None
-    if case_id:
-        case = conn.execute("SELECT * FROM recovery_cases WHERE id=?", (case_id,)).fetchone()
-        result = core_plans(engine_rows(conn), case["part_model"], user["name"], case["downtime_rate"],
-                            [order["source_part_id"]])
-        cur = conn.execute(
-            "INSERT INTO recovery_cases(buyer_id,part_model,required_specs_json,machine_model,quantity,location,urgency,downtime_rate,status,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,'replan',?)",
-            (user["id"], case["part_model"], case["required_specs_json"], case["machine_model"], case["quantity"],
-             case["location"], case["urgency"], case["downtime_rate"], now()),
-        )
-        replan_id = cur.lastrowid
-        saved = save_plan_results(conn, replan_id, result)
-        conn.execute("UPDATE returns SET replan_case_id=? WHERE order_id=? AND id=(SELECT MAX(id) FROM returns WHERE order_id=?)",
-                     (replan_id, order_id, order_id))
-        log(conn, user, "automatic replan search", "recovery_cases", replan_id, f"{len(saved)} alternatives, source excluded")
-    log(conn, user, "return requested", "orders", order_id, reason)
+    replan_id, count = create_replan(conn, order, cur.lastrowid)
+    log(conn, user, "return requested with automatic replan", "orders", order_id,
+        f"{reason}; case {replan_id}, {count} alternatives")
     conn.commit()
-    return jsonify(ok=True, replan_case_id=replan_id, note="Alternative plans require fresh buyer approval; no replacement order is created automatically.", demo=DEMO_LABEL)
+    return jsonify(ok=True, replan_case_id=replan_id,
+                   note="Alternative plans require fresh buyer approval; no replacement order is created automatically.", demo=DEMO_LABEL)
 
 
 @api.route("/returns", methods=["GET", "POST"])
@@ -1295,7 +1526,14 @@ def returns_view(conn, user):
         rows = conn.execute(
             "SELECT r.* FROM returns r JOIN orders o ON o.id=r.order_id WHERE o.buyer_id=? OR o.seller_id=? ORDER BY r.id DESC",
             (user["id"], user["id"]))
-    return jsonify(returns=[as_dict(r) for r in rows])
+    result = []
+    for row in rows:
+        item = as_dict(row)
+        order = conn.execute("SELECT * FROM orders WHERE id=?", (row["order_id"],)).fetchone()
+        item["buyer"] = order_view(conn, order)["buyer"] if order else "unknown"
+        item["seller"] = order_view(conn, order)["seller"] if order else "unknown"
+        result.append(item)
+    return jsonify(returns=result)
 
 
 @api.post("/returns/<int:return_id>/seller-response")
@@ -1328,12 +1566,20 @@ def demo_refund(conn, user, return_id):
     row = conn.execute("SELECT * FROM returns WHERE id=?", (return_id,)).fetchone()
     if not row:
         return error("Return not found", 404)
-    conn.execute("UPDATE returns SET refund_status='demo refunded' WHERE id=?", (return_id,))
+    if conn.execute("SELECT 1 FROM payments WHERE order_id=? AND kind='refund' AND status='demo refunded'",
+                    (row["order_id"],)).fetchone():
+        return error("Demo refund already issued for this order", 409)
+    paid = conn.execute(
+        "SELECT COALESCE(SUM(amount),0) n FROM payments WHERE order_id=? AND kind='charge' AND status IN ('confirmed','settled')",
+        (row["order_id"],)).fetchone()["n"]
+    if paid <= 0:
+        paid = conn.execute("SELECT amount FROM orders WHERE id=?", (row["order_id"],)).fetchone()["amount"]
+    conn.execute("UPDATE returns SET refund_status='demo refunded',status='approved' WHERE id=?", (return_id,))
     conn.execute("INSERT INTO payments(order_id,amount,status,demo_reference,kind,created_at) VALUES(?,?,'demo refunded',?,'refund',?)",
-                 (row["order_id"], 0, "REFUND-" + secrets.token_hex(4).upper(), now()))
-    log(conn, user, "demo refund issued", "returns", return_id, "No real funds transferred")
+                 (row["order_id"], paid, "REFUND-" + secrets.token_hex(4).upper(), now()))
+    log(conn, user, "demo refund issued", "returns", return_id, f"{paid} demo units; no real funds transferred")
     conn.commit()
-    return jsonify(ok=True, demo=DEMO_LABEL)
+    return jsonify(ok=True, amount=paid, demo=DEMO_LABEL)
 
 
 # --- Ranking and admin ---------------------------------------------------
@@ -1363,8 +1609,10 @@ def company_decision(conn, user, company_id):
     if decision not in {"approve", "reject"}:
         return error("Decision must be approve or reject")
     status = "approved" if decision == "approve" else "rejected"
-    conn.execute("UPDATE companies SET approval_status=?,verification_status=? WHERE id=?",
-                 (status, "demo verified" if decision == "approve" else "rejected", company_id))
+    cur = conn.execute("UPDATE companies SET approval_status=?,verification_status=? WHERE id=?",
+                       (status, "demo verified" if decision == "approve" else "rejected", company_id))
+    if cur.rowcount != 1:
+        return error("Company not found", 404)
     conn.execute("UPDATE users SET approved=? WHERE company_id=?", (1 if decision == "approve" else 0, company_id))
     log(conn, user, f"company {decision}", "companies", company_id)
     conn.commit()
@@ -1387,10 +1635,16 @@ def admin_fraud(conn, user):
     if denial:
         return denial
     d = body()
-    if not d.get("company_id") or not d.get("reason"):
+    if not d.get("company_id") or not str(d.get("reason", "")).strip():
         return error("company_id and reason are required")
+    try:
+        company_id = int(d["company_id"])
+    except (TypeError, ValueError):
+        return error("company_id must be a number")
+    if not conn.execute("SELECT 1 FROM companies WHERE id=?", (company_id,)).fetchone():
+        return error("Company not found", 404)
     cur = conn.execute("INSERT INTO fraud_flags(company_id,entity,entity_id,reason,status,created_at) VALUES(?,?,?,?, 'open',?)",
-                       (int(d["company_id"]), str(d.get("entity", "")), str(d.get("entity_id", "")), str(d["reason"]), now()))
+                       (company_id, str(d.get("entity", ""))[:100], str(d.get("entity_id", ""))[:100], str(d["reason"])[:500], now()))
     log(conn, user, "fraud flag created", "fraud_flags", cur.lastrowid)
     conn.commit()
     return jsonify(id=cur.lastrowid, ok=True), 201
@@ -1400,13 +1654,22 @@ def admin_fraud(conn, user):
 @auth
 def admin_complaint(conn, user):
     d = body()
-    company = require_company(conn, user)
-    if isinstance(company, tuple):
-        return company
+    if user["role"] == "admin":
+        try:
+            company_id = int(d.get("company_id", 0) or 0)
+        except (TypeError, ValueError):
+            return error("company_id must be a number")
+        if not company_id or not conn.execute("SELECT 1 FROM companies WHERE id=?", (company_id,)).fetchone():
+            return error("Select an existing company for the complaint")
+    else:
+        company = require_company(conn, user)
+        if isinstance(company, tuple):
+            return company
+        company_id = company["id"]
     if not str(d.get("reason", "")).strip():
         return error("Complaint reason is required")
     cur = conn.execute("INSERT INTO complaints(company_id,order_id,reason,status,created_at) VALUES(?,?,?,'open',?)",
-                       (company["id"], d.get("order_id"), str(d["reason"]), now()))
+                       (company_id, d.get("order_id") or None, str(d["reason"])[:500], now()))
     log(conn, user, "complaint filed", "complaints", cur.lastrowid)
     conn.commit()
     return jsonify(id=cur.lastrowid, ok=True), 201
@@ -1421,7 +1684,9 @@ def complaint_status(conn, user, complaint_id):
     status = str(body().get("status", ""))
     if status not in {"open", "investigating", "resolved"}:
         return error("Invalid status")
-    conn.execute("UPDATE complaints SET status=? WHERE id=?", (status, complaint_id))
+    cur = conn.execute("UPDATE complaints SET status=? WHERE id=?", (status, complaint_id))
+    if cur.rowcount != 1:
+        return error("Complaint not found", 404)
     log(conn, user, "complaint status updated", "complaints", complaint_id, status)
     conn.commit()
     return jsonify(ok=True)
