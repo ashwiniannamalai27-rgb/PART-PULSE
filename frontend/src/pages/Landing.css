@@ -176,6 +176,25 @@ html:has(.pp-landing) {
   color: #cbd5e1;
 }
 
+.pp-home-search {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 680px;
+  margin-top: 24px;
+  padding: 8px;
+  border: 1px solid rgba(255,255,255,.25);
+  border-radius: 15px;
+  background: white;
+  color: #0f766e;
+  box-shadow: 0 15px 40px rgba(0,0,0,.2);
+}
+
+.pp-home-search > svg { flex: 0 0 auto; margin-left: 8px; }
+.pp-home-search input { width: 100%; min-width: 0; border: 0; outline: 0; color: #0f172a; font: inherit; }
+.pp-home-search input::placeholder { color: #64748b; }
+.pp-home-search .btn { flex: 0 0 auto; }
+
 .pp-hero-actions {
   display: flex;
   flex-wrap: wrap;
@@ -731,6 +750,20 @@ html:has(.pp-landing) {
 
   .pp-hero-actions {
     flex-direction: column;
+  }
+
+  .pp-home-search {
+    align-items: stretch;
+    flex-wrap: wrap;
+  }
+
+  .pp-home-search input {
+    flex: 1 1 calc(100% - 55px);
+    min-height: 42px;
+  }
+
+  .pp-home-search .btn {
+    flex: 1 1 100%;
   }
 
   .pp-network {

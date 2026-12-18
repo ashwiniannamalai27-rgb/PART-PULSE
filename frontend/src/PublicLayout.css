@@ -57,7 +57,7 @@
 .public-links {
   display: flex;
   align-items: center;
-  gap: 22px;
+  gap: 16px;
 }
 
 .public-links > button:not(.btn) {
@@ -66,7 +66,7 @@
   background: transparent;
   border: none;
   color: #475569;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -169,6 +169,61 @@
   outline-offset: 4px;
 }
 
+.company-profile-heading {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin: 18px 0 24px;
+}
+
+.company-profile-heading h1,
+.company-directory-intro h1 {
+  margin: 0 0 6px;
+  font-size: clamp(26px, 4vw, 38px);
+}
+
+.company-profile-heading p,
+.company-directory-intro p { margin: 0; color: #64748b; }
+
+.company-profile-icon {
+  display: grid;
+  width: 54px;
+  height: 54px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 15px;
+  background: #f0fdfa;
+  color: #0f766e;
+}
+
+.company-directory-intro { padding: clamp(22px, 4vw, 38px); }
+.company-directory-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.company-directory-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid #e2e8f0;
+  border-radius: 15px;
+  background: #fff;
+  color: #0f172a;
+  text-align: left;
+  cursor: pointer;
+  transition: transform .2s ease, box-shadow .2s ease, border-color .2s ease;
+}
+.company-directory-card:hover { transform: translateY(-3px); border-color: #0f766e; box-shadow: 0 12px 25px rgba(15,23,42,.08); }
+.company-directory-card > svg { flex: 0 0 auto; margin-left: auto; color: #0f766e; }
+.company-directory-copy { display: grid; min-width: 0; gap: 5px; }
+.company-directory-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.company-directory-copy small { color: #64748b; }
+.company-profile-products { display: grid; gap: 10px; }
+.company-profile-part { display: flex; align-items: center; gap: 14px; padding: 14px; border: 1px solid #e2e8f0; border-radius: 12px; background: #fff; }
+.company-profile-part-icon { display: grid; width: 42px; height: 42px; flex: 0 0 auto; place-items: center; border-radius: 11px; background: #f0fdfa; color: #0f766e; }
+.company-profile-part-info { display: grid; min-width: 0; gap: 4px; }
+.company-profile-part-info span { color: #64748b; font-size: 12px; }
+.company-profile-part-price { margin-left: auto; font-weight: 800; white-space: nowrap; }
+
 /* Responsive navigation */
 
 @media (max-width: 1000px) {
@@ -195,6 +250,8 @@
     align-items: stretch;
     gap: 12px;
   }
+
+  .public-links > button:not(.btn) { width: 100%; text-align: left; }
 
   .public-links > button {
     text-align: left;
@@ -225,6 +282,10 @@
     font-size: 12px;
     align-items: flex-start;
   }
+
+  .company-directory-grid { grid-template-columns: 1fr; }
+  .company-profile-part { flex-wrap: wrap; }
+  .company-profile-part-price { margin-left: 56px; }
 
 }
 

@@ -51,9 +51,9 @@ function ProductImage({ part }) {
   )
 }
 
-export default function Catalogue({ notify, onNavigate }) {
+export default function Catalogue({ notify, onNavigate, onRequireLogin, session, navigationOptions = {} }) {
   const [filters, setFilters] = useState({
-    part: '',
+    part: navigationOptions.search || '',
     condition: '',
     company: '',
     available: '',
@@ -88,6 +88,12 @@ export default function Catalogue({ notify, onNavigate }) {
       )
 
       setParts(data.parts || [])
+      if (navigationOptions.purchasePartId) {
+        const requestedPart = (data.parts || []).find(
+          part => Number(part.id) === Number(navigationOptions.purchasePartId)
+        )
+        if (requestedPart && session) openPurchase(requestedPart)
+      }
     } catch (err) {
       setError(err.message)
     } finally {
@@ -119,6 +125,10 @@ export default function Catalogue({ notify, onNavigate }) {
   }
 
   function openPurchase(part) {
+    if (!session) {
+      onRequireLogin('catalogue', { purchasePartId: part.id })
+      return
+    }
     setSelectedPart(part)
     setQuantity('1')
     setMachine('')
@@ -163,7 +173,7 @@ export default function Catalogue({ notify, onNavigate }) {
           icon={ShieldCheck}
           onClick={() => onNavigate('emergency')}
         >
-          Emergency recovery
+          Find missing part
         </Button>
       </section>
 
@@ -180,7 +190,7 @@ export default function Catalogue({ notify, onNavigate }) {
 
         <input
           aria-label="Search spare parts"
-          placeholder="Search spare parts, model or machine..."
+          placeholder="Search by part name or model number..."
           value={filters.part}
           onChange={e =>
             updateFilter('part', e.target.value)
@@ -335,10 +345,14 @@ export default function Catalogue({ notify, onNavigate }) {
 
                 <h2>{part.model || 'Unknown model'}</h2>
 
-                <div className="market-supplier">
+                <button
+                  className="market-supplier market-supplier-link"
+                  onClick={() => onNavigate('companies', { companyId: part.company_id })}
+                >
                   <Factory size={17} />
                   {part.company_name || 'Unknown supplier'}
-                </div>
+                  <ArrowRight size={14} />
+                </button>
 
                 <div className="market-price">
                   {part.price != null && part.price !== ''
@@ -353,6 +367,10 @@ export default function Catalogue({ notify, onNavigate }) {
                    part.eta_hours !== ''
                     ? `Estimated delivery: ${part.eta_hours} hours`
                     : 'Delivery estimate unknown'}
+                </div>
+
+                <div className="market-availability">
+                  {part.available ? 'Available' : 'Availability not confirmed'}
                 </div>
 
                 <div className="market-card-actions">

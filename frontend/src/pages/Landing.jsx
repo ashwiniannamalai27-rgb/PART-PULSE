@@ -3,8 +3,8 @@ import React, { useState } from 'react'
 import {
   Activity, AlertTriangle, ArrowRight,
   Boxes, CheckCircle2, Network, Search,
-  ShieldCheck, Timer, Menu, X, Factory,
-  ChevronRight, PackageCheck
+  ShieldCheck, Timer, Factory, ChevronRight,
+  PackageCheck, PackageSearch
 } from 'lucide-react'
 import { Button } from '../components/ui.jsx'
 import './Landing.css'
@@ -95,53 +95,14 @@ function FeatureImage({ src, alt, Icon }) {
 export default function Landing({
   onLogin,
   onRegister,
-  onEmergency
+  onEmergency,
+  onSearch,
+  marketplace
 }) {
-  const [menuOpen, setMenuOpen] = useState(false)
-
-  const closeMenu = () => setMenuOpen(false)
+  const [searchValue, setSearchValue] = useState('')
 
   return (
     <div className="landing pp-landing">
-
-      <header className="pp-nav">
-        <a href="#home" className="pp-brand">
-          <span className="pp-brand-icon">
-            <Activity size={24} />
-          </span>
-          <span>PART <em>PULSE</em></span>
-        </a>
-
-        <button
-          className="pp-menu-toggle"
-          aria-label="Toggle navigation"
-          aria-expanded={menuOpen}
-          aria-controls="pp-navigation"
-          onClick={() => setMenuOpen(!menuOpen)}
-        >
-          {menuOpen ? <X /> : <Menu />}
-        </button>
-
-        <nav
-          id="pp-navigation"
-          className={`pp-nav-links ${menuOpen ? 'open' : ''}`}
-          aria-label="Main navigation"
-        >
-          <a href="#home" onClick={closeMenu}>Home</a>
-          <a href="#features" onClick={closeMenu}>Features</a>
-          <a href="#workflow" onClick={closeMenu}>How it works</a>
-          <a href="#about" onClick={closeMenu}>About</a>
-        </nav>
-
-        <div className="pp-nav-actions">
-          <Button variant="ghost" onClick={onLogin}>
-            Sign in
-          </Button>
-          <Button onClick={onRegister}>
-            Register company
-          </Button>
-        </div>
-      </header>
 
       <main>
 
@@ -154,33 +115,50 @@ export default function Landing({
             </div>
 
             <h1>
-              Less downtime.
+              Find industrial parts.
               <br />
-              <span>More uptime.</span>
+              <span>Keep work moving.</span>
             </h1>
 
             <p>
-              Discover compatible industrial spare parts,
-              connect verified factories and coordinate
-              protected recovery chains when production
-              cannot wait.
+              Search published spare parts by name or model,
+              compare suppliers and browse public company
+              profiles. Sign in only when an action needs it.
             </p>
 
+            <form
+              className="pp-home-search"
+              onSubmit={event => {
+                event.preventDefault()
+                onSearch?.(searchValue.trim())
+              }}
+            >
+              <Search size={21} aria-hidden="true" />
+              <input
+                aria-label="Search by part name or model number"
+                placeholder="Search part name or model number"
+                value={searchValue}
+                onChange={event => setSearchValue(event.target.value)}
+              />
+              <Button type="submit" icon={Search}>Search parts</Button>
+            </form>
+
             <div className="pp-hero-actions">
+              <Button
+                size="lg"
+                icon={PackageSearch}
+                variant="secondary"
+                onClick={() => onSearch?.('')}
+              >
+                Browse spare parts
+              </Button>
+
               <Button
                 size="lg"
                 icon={ArrowRight}
                 onClick={onEmergency}
               >
-                Start emergency recovery
-              </Button>
-
-              <Button
-                size="lg"
-                variant="secondary"
-                onClick={onRegister}
-              >
-                Join the network
+                Find a missing part
               </Button>
             </div>
 
@@ -200,7 +178,7 @@ export default function Landing({
             </div>
 
             <small className="pp-demo-note">
-              Hackathon prototype · Simulated external services
+              Demo marketplace · Listings and company profiles are sample data
             </small>
           </div>
 
@@ -261,6 +239,8 @@ export default function Landing({
             </div>
           </div>
         </section>
+
+        {marketplace}
 
         <section className="pp-section pp-problems">
           <div className="pp-section-heading">
@@ -382,32 +362,6 @@ export default function Landing({
         </section>
 
       </main>
-
-      <footer className="pp-footer">
-        <div className="pp-footer-top">
-          <div>
-            <div className="pp-brand">
-              <Activity size={24} />
-              PART PULSE
-            </div>
-            <p>Failure-resilient industrial recovery network.</p>
-          </div>
-
-          <nav aria-label="Footer navigation">
-            <a href="#home">Home</a>
-            <a href="#features">Features</a>
-            <a href="#workflow">How it works</a>
-            <a href="#about">About</a>
-          </nav>
-        </div>
-
-        <div className="pp-footer-bottom">
-          Hackathon demonstration only. No real payments,
-          government verification, GPS, OTP delivery or
-          industrial safety certification.
-          Not for actual industrial decisions.
-        </div>
-      </footer>
 
     </div>
   )

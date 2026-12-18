@@ -36,6 +36,15 @@ app.register_blueprint(application_api, url_prefix="/api")
 def require_login():
     # Application routes enforce their own auth; these are the legacy aliases.
     public = {"/api/login", "/api/register", "/api/auth/login", "/api/auth/register"}
+    segments = request.path.strip("/").split("/")
+    public_get = request.method == "GET" and (
+        request.path in {"/api/catalogue", "/api/companies"}
+        or (len(segments) == 3 and segments[:2] == ["api", "companies"] and segments[2].isdigit())
+        or (len(segments) == 4 and segments[:2] == ["api", "parts"]
+            and segments[2].isdigit() and segments[3] == "passport")
+    )
+    if public_get:
+        return None
     if request.path.startswith("/api/") and request.path not in public and not session.get("user"):
         return jsonify(error="Login required"), 401
     return None

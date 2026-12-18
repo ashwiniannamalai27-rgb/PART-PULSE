@@ -30,6 +30,8 @@ import Dashboard from './pages/Dashboard.jsx'
 import Emergency from './pages/Emergency.jsx'
 import Inventory from './pages/Inventory.jsx'
 import Landing from './pages/Landing.jsx'
+import MarketplaceHome from './pages/MarketplaceHome.jsx'
+import Companies from './pages/Companies.jsx'
 import Orders from './pages/Orders.jsx'
 import Ranking from './pages/Ranking.jsx'
 import Returns from './pages/Returns.jsx'
@@ -70,6 +72,7 @@ const navGroups = {
 const PUBLIC_PAGES = [
   'landing',
   'catalogue',
+  'companies',
   'auth'
 ]
 
@@ -90,12 +93,19 @@ function getPageFromUrl() {
 
   if (!path) return 'landing'
 
-  return [...PUBLIC_PAGES, ...PRIVATE_PAGES].includes(path)
-    ? path
-    : 'landing'
+  if (/^companies\/\d+$/.test(path)) return 'companies'
+  return [...PUBLIC_PAGES, ...PRIVATE_PAGES].includes(path) ? path : 'landing'
 }
 
-function pageUrl(page) {
+function getCompanyIdFromUrl() {
+  const match = window.location.pathname.match(/^\/companies\/(\d+)\/?$/i)
+  return match ? Number(match[1]) : null
+}
+
+function pageUrl(page, options = {}) {
+  if (page === 'companies' && options.companyId) {
+    return `/companies/${options.companyId}`
+  }
   return page === 'landing' ? '/' : `/${page}`
 }
 
@@ -138,7 +148,7 @@ export default function App() {
     setSidebarOpen(false)
     setPublicMenuOpen(false)
 
-    const url = pageUrl(next)
+    const url = pageUrl(next, nextOptions)
 
     if (window.location.pathname !== url) {
       if (replace) {
@@ -163,7 +173,7 @@ export default function App() {
         if (initialPage === 'auth') {
           changePage('dashboard', {}, true)
         } else if (canAccess(data, initialPage)) {
-          changePage(initialPage, {}, true)
+          changePage(initialPage, { companyId: getCompanyIdFromUrl() }, true)
         } else {
           changePage('dashboard', {}, true)
         }
@@ -178,7 +188,7 @@ export default function App() {
           setAuthMode('login')
           changePage('auth', {}, true)
         } else {
-          changePage(initialPage, {}, true)
+          changePage(initialPage, { companyId: getCompanyIdFromUrl() }, true)
         }
 
       } finally {
@@ -209,7 +219,7 @@ export default function App() {
       }
 
       setPage(next)
-      setOptions({})
+      setOptions({ companyId: getCompanyIdFromUrl() })
       setSidebarOpen(false)
       setPublicMenuOpen(false)
     }
@@ -355,26 +365,17 @@ export default function App() {
           onLogin={() => openAuth('login')}
           onRegister={() => openAuth('register')}
           onEmergency={() => navigate('emergency')}
-          onBrowse={() => navigate('catalogue')}
+          onSearch={search => navigate('catalogue', { search })}
+          marketplace={(
+            <MarketplaceHome
+              onNavigate={navigate}
+              onRequireLogin={requireLogin}
+              session={session}
+            />
+          )}
         />
 
-        <section className="public-market-cta">
-          <PackageSearch size={42} />
-
-          <h2>Explore industrial spare parts</h2>
-
-          <p>
-            Browse published products from industrial
-            suppliers without signing in.
-          </p>
-
-          <Button
-            icon={PackageSearch}
-            onClick={() => navigate('catalogue')}
-          >
-            Browse marketplace
-          </Button>
-        </section>
+        <PublicFooter />
 
       </div>
     )
@@ -422,6 +423,31 @@ export default function App() {
           </div>
         )}
 
+      </div>
+    )
+  }
+
+  if (page === 'companies') {
+    return (
+      <div className="public-site">
+        <PublicNavbar
+          session={session}
+          page={page}
+          navigate={navigate}
+          openAuth={openAuth}
+          logout={logout}
+          menuOpen={publicMenuOpen}
+          setMenuOpen={setPublicMenuOpen}
+        />
+        <main className="public-content">
+          <Companies
+            companyId={options.companyId}
+            onNavigate={navigate}
+            onRequireLogin={requireLogin}
+          />
+        </main>
+        <PublicFooter />
+        {toast && <div className="toast" role="status">{toast}</div>}
       </div>
     )
   }
@@ -675,8 +701,16 @@ function PublicNavbar({
           Spare Parts
         </button>
 
+        <button onClick={() => navigate('companies')}>
+          Companies
+        </button>
+
         <button onClick={() => navigate('emergency')}>
-          Emergency Recovery
+          Find Missing Part
+        </button>
+
+        <button onClick={() => navigate('orders')}>
+          My Orders
         </button>
 
         {session ? (
@@ -685,7 +719,7 @@ function PublicNavbar({
               icon={UserCircle}
               onClick={() => navigate('dashboard')}
             >
-              Dashboard
+              My Dashboard
             </Button>
 
             <Button
@@ -700,13 +734,13 @@ function PublicNavbar({
           <>
             <Button
               variant="secondary"
-              onClick={() => openAuth('login', page)}
+              onClick={() => openAuth('login', 'dashboard')}
             >
               Sign in
             </Button>
 
             <Button
-              onClick={() => openAuth('register', page)}
+              onClick={() => openAuth('register', 'dashboard')}
             >
               Register company
             </Button>

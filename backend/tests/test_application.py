@@ -67,6 +67,27 @@ class ApplicationTests(unittest.TestCase):
         self.assertNotIn("quantity", fields)
         self.assertNotIn("reserve", fields)
 
+    def test_public_marketplace_and_company_profiles_are_sanitized(self):
+        response = self.client.get("/api/catalogue")
+        self.assertEqual(response.status_code, 200, response.get_json())
+        parts = response.get_json()["parts"]
+        self.assertTrue(parts)
+        self.assertTrue(all(part["available"] for part in parts))
+        self.assertTrue(all("quantity" not in part and "reserve" not in part for part in parts))
+        self.assertTrue(all("evidence" not in part and "source" not in part for part in parts))
+
+        companies = self.client.get("/api/companies")
+        self.assertEqual(companies.status_code, 200)
+        company = next(item for item in companies.get_json()["companies"] if item["name"] == "Factory C")
+        profile = self.client.get(f"/api/companies/{company['id']}")
+        self.assertEqual(profile.status_code, 200)
+        self.assertEqual(profile.get_json()["company"]["name"], "Factory C")
+        self.assertTrue(profile.get_json()["parts"])
+
+        hidden = self.client.get("/api/catalogue?part=PUMP-X")
+        self.assertEqual(hidden.status_code, 200)
+        self.assertEqual(hidden.get_json()["parts"], [])
+
     def test_emergency_search_plans_and_hidden_sources(self):
         self.login(self.client)
         created = self.client.post("/api/recovery/cases", json={"part_model": "BR6205", "downtime_rate": 1000})

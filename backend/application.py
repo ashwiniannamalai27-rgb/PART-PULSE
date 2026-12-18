@@ -142,7 +142,10 @@ def require_company(conn, user):
 
 
 def public_company(conn, cid):
-    row = conn.execute("SELECT id,name,business_type,verification_status,approval_status FROM companies WHERE id=?", (cid,)).fetchone()
+    row = conn.execute(
+        "SELECT id,name,business_type,verification_status FROM companies "
+        "WHERE id=? AND approval_status='approved'", (cid,)
+    ).fetchone()
     return as_dict(row)
 
 
@@ -722,15 +725,16 @@ def review_import_row(conn, user, row_id):
 # --- Catalogue, passport and identification ------------------------------
 PASSPORT_FIELDS = (
     "id", "model", "name", "specs", "condition", "manufacture_date", "usage_hours",
-    "price", "delivery_cost", "eta_hours", "return_terms", "evidence", "source", "status",
+    "price", "delivery_cost", "eta_hours", "return_terms", "status",
 )
 
 
 def public_passport_fields(row):
-    """Only approved passport fields; never expose private stock counts or reserves."""
+    """Expose published product details only, never inventory or internal evidence."""
     item = row_part(row)
     public = {key: item.get(key) for key in PASSPORT_FIELDS}
     public["unknown_fields"] = [key for key in PASSPORT_FIELDS[3:] if public.get(key) in ("", "unknown", None, {})]
+    public["available"] = row["quantity"] > row["reserve"]
     return public
 
 
@@ -742,15 +746,31 @@ def passport(row, conn):
 
 
 @api.get("/catalogue")
-@auth
-def catalogue(conn, user):
+def catalogue():
+    conn = db()
+    try:
+        return public_catalogue(conn)
+    finally:
+        conn.close()
+
+
+def public_catalogue(conn):
     params = []
-    sql = "SELECT p.*,c.name AS company_name FROM parts p JOIN companies c ON c.id=p.company_id WHERE p.status IN ('active','verified')"
-    for key, column in [("part", "p.model"), ("model", "p.model"), ("condition", "p.condition"), ("company", "c.name")]:
+    sql = (
+        "SELECT p.*,c.id AS company_id,c.name AS company_name FROM parts p "
+        "JOIN companies c ON c.id=p.company_id "
+        "WHERE p.status IN ('active','verified') AND c.approval_status='approved' "
+        "AND p.quantity > p.reserve"
+    )
+    for key, column in [("model", "p.model"), ("condition", "p.condition"), ("company", "c.name")]:
         value = request.args.get(key)
         if value:
             sql += f" AND LOWER({column}) LIKE ?"
             params.append(f"%{value.lower()}%")
+    part_query = request.args.get("part")
+    if part_query:
+        sql += " AND (LOWER(p.model) LIKE ? OR LOWER(p.name) LIKE ?)"
+        params.extend([f"%{part_query.lower()}%", f"%{part_query.lower()}%"])
     if request.args.get("available") == "1":
         sql += " AND p.quantity > p.reserve"
     try:
@@ -766,20 +786,60 @@ def catalogue(conn, user):
         sql += " AND LOWER(p.name) LIKE ?"
         params.append(f"%{request.args['machine'].lower()}%")
     rows = conn.execute(sql + " ORDER BY p.id DESC LIMIT 100", params).fetchall()
-    return jsonify(parts=[dict(public_passport_fields(r), company_name=r["company_name"]) for r in rows])
+    return jsonify(parts=[dict(
+        public_passport_fields(r), company_id=r["company_id"], company_name=r["company_name"]
+    ) for r in rows])
+
+
+@api.get("/companies")
+def public_companies():
+    conn = db()
+    try:
+        rows = conn.execute(
+            "SELECT c.id,c.name,c.business_type,c.verification_status,COUNT(p.id) AS listing_count "
+            "FROM companies c JOIN parts p ON p.company_id=c.id "
+            "WHERE c.approval_status='approved' AND p.status IN ('active','verified') "
+            "AND p.quantity > p.reserve GROUP BY c.id ORDER BY c.name"
+        ).fetchall()
+        return jsonify(companies=[as_dict(row) for row in rows])
+    finally:
+        conn.close()
+
+
+@api.get("/companies/<int:company_id>")
+def public_company_profile(company_id):
+    conn = db()
+    try:
+        company = public_company(conn, company_id)
+        if not company:
+            return error("Company profile not found", 404)
+        rows = conn.execute(
+            "SELECT * FROM parts WHERE company_id=? AND status IN ('active','verified') "
+            "AND quantity > reserve ORDER BY id DESC LIMIT 100", (company_id,)
+        ).fetchall()
+        return jsonify(company=company, parts=[public_passport_fields(row) for row in rows])
+    finally:
+        conn.close()
 
 
 @api.get("/parts/<int:part_id>/passport")
-@auth
-def part_passport(conn, user, part_id):
-    row = conn.execute("SELECT * FROM parts WHERE id=?", (part_id,)).fetchone()
-    if not row:
-        return error("Part not found", 404)
-    compatible_models = [as_dict(r) for r in conn.execute(
-        "SELECT machine_model,part_model,manual_reference,verified FROM bom_components WHERE part_model=?", (row["model"],))]
-    item = passport(row, conn)
-    item["compatibility"] = compatible_models or [dict(machine_model="unknown", verified=False)]
-    return jsonify(passport=item)
+def part_passport(part_id):
+    conn = db()
+    try:
+        row = conn.execute(
+            "SELECT p.* FROM parts p JOIN companies c ON c.id=p.company_id "
+            "WHERE p.id=? AND p.status IN ('active','verified') "
+            "AND p.quantity > p.reserve AND c.approval_status='approved'", (part_id,)
+        ).fetchone()
+        if not row:
+            return error("Published product not found", 404)
+        compatible_models = [as_dict(r) for r in conn.execute(
+            "SELECT machine_model,part_model,manual_reference,verified FROM bom_components WHERE part_model=?", (row["model"],))]
+        item = passport(row, conn)
+        item["compatibility"] = compatible_models or [dict(machine_model="unknown", verified=False)]
+        return jsonify(passport=item)
+    finally:
+        conn.close()
 
 
 @api.post("/identify")
