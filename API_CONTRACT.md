@@ -3,3 +3,19 @@ Current starter endpoints (preserve until coordinated migration): POST /api/logi
 Search returns {plans:[{kind,source,replacement,hours,cost}],hidden:[]}. Current hidden response needs privacy hardening.
 Target additions (not implemented): POST /api/identify (multipart photo or text); POST /api/import, POST /api/import/:id/review; GET/POST /api/machines; POST /api/discovery/:id/respond; POST /api/plans/:id/approve; POST /api/plans/:id/reserve; POST /api/plans/:id/cancel; POST /api/orders/:id/payment; POST /api/orders/:id/shipment; POST /api/orders/:id/receipt; POST /api/orders/:id/return; GET /api/ranking; GET /api/admin/audit.
 Use JSON, session authentication, company/role authorization, 400 invalid input, 401 unauthenticated, 403 forbidden, 409 conflict. Errors {error: string}. No fake success. Update this file and frontend client together when changing shapes. Target routes are proposals until tested.
+
+## Application branch additions (implemented, additive)
+
+Registered by `backend/application.py` under `/api`. Legacy paths above remain available as compatibility aliases. Core algorithms remain in `backend/engine.py` (Developer 1).
+
+- Auth/verification: `POST /auth/register {company_name,business_type,registration_number,gstin,udyam,representative,email,phone,address,password}`, `POST /auth/login {name,password}`, `GET /auth/me`, `POST /auth/logout`, `POST /verification/demo-otp`, `POST /verification/demo-otp/confirm {otp}`, `POST /verification/demo-bank {status}`, `POST /verification/demo-government`. All verification endpoints are explicitly demo simulations.
+- Dashboard: `GET /dashboard` returns company-scoped `inventory`, `orders`, `purchases`, `supplies`, `payments`, `returns`, `shipments`, `cases`, `machines`, `ranking`, `estimated_downtime_savings_demo` and `metrics`. Admin receives `pending_companies`, `companies`, `orders`, `disputes`, `complaints`, `fraud`, `audit`, `ranking`.
+- Inventory: `GET/POST /inventory`, `PUT/DELETE /inventory/:id`, `GET/POST /machines`, `GET /catalogue?part=&condition=&company=&available=&min_price=&max_price=&machine=`, `GET /parts/:id/passport`, `POST /identify`.
+- Import: `POST /import` (multipart `file`, `source=excel|ocr`), `GET /import`, `POST /import/:id/review {decision,reviewed}`. OCR requires Tesseract in the backend environment; XLSX requires `openpyxl`; CSV works without it. Rows remain `staged` until a human approves.
+- Recovery: `POST /recovery/cases`, `POST /recovery/cases/:id/search {excluded}`, `GET /recovery/cases/:id/plans`, `GET /recovery/cases/:id/chain`, `POST /plans/:id/approve {decision,role,note}`, `POST /plans/:id/reserve`, `POST /plans/:id/cancel`.
+- Discovery: `GET/POST /discovery`, `POST /discovery/:id/respond {response,evidence}`.
+- Orders/delivery: `GET/POST /orders`, `GET /orders/:id`, `POST /orders/:id/payment {action}`, `GET /orders/:id/payments`, `POST /orders/:id/shipment {courier_name,packaging,pre_dispatch_evidence,charges,eta,seal_id}`, `POST/GET /orders/:id/tracking`, `POST /orders/:id/receipt {otp}`, `POST /orders/:id/inspection {accepted,rating,reason,evidence}`, `GET/POST /orders/:id/chat {body,attachment,kind}`.
+- Returns: `POST /orders/:id/return {reason,evidence}`, `GET/POST /returns`, `POST /returns/:id/seller-response {decision}`, `POST /returns/:id/refund` (admin).
+- Ranking/admin: `GET /ranking`, `POST /admin/companies/:id/decision {decision}`, `GET /admin/audit`, `POST /admin/fraud`, `POST /admin/complaints`, `POST /admin/complaints/:id/status`.
+
+Notes for Developer 1: `engine_rows()` in `backend/application.py` adapts stored `parts` rows to the existing `plans(rows, part, buyer, rate, excluded)` shape. It maps application status `active` to engine status `verified` and does not alter algorithm logic. Reservation, approval and replanning persistence live in application routes and use core planner results only. No endpoint returns a fabricated rescue chain or product demand forecast.

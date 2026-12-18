@@ -1,95 +1,235 @@
-import os,json,sqlite3
-from flask import Flask,request,session,jsonify
-from werkzeug.security import generate_password_hash,check_password_hash
-from engine import plans
-app=Flask(__name__); app.secret_key=os.environ.get('SECRET_KEY','local-demo-only-change-me')
-DB=os.path.join(os.path.dirname(__file__),'demo.db')
-def db():
-    c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
+"""PART PULSE Flask entry point.
 
-def init():
-    with db() as c:
-        c.executescript('''CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,password TEXT,approved INTEGER DEFAULT 0); CREATE TABLE IF NOT EXISTS stock(id INTEGER PRIMARY KEY,data TEXT); CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,buyer TEXT,seller TEXT,source INTEGER,replacement INTEGER,status TEXT,part TEXT); CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY,order_id INTEGER,sender TEXT,body TEXT); CREATE TABLE IF NOT EXISTS ratings(buyer TEXT,seller TEXT,PRIMARY KEY(buyer,seller));''')
-        for n in ['Factory A','Factory B','Factory C','Repair Shop','admin']:
-            c.execute('INSERT OR IGNORE INTO users VALUES(?,?,1)',(n,generate_password_hash('demo1234')))
-        if not c.execute('SELECT 1 FROM stock').fetchone():
-            for i,(company,part,qty,reserve,hours,status) in enumerate([('Factory B','BR6205',1,1,1,'verified'),('Factory C','BR6205',5,1,8,'verified'),('Repair Shop','PUMP-X',1,0,3,'potential'),('Factory C','BELT-A',4,1,4,'verified')],1):
-                r=dict(id=i,company=company,part=part,qty=qty,reserve=reserve,hours=hours,status=status,price=850,delivery=100,consent=True,safe_hours=12,specs={'model':part},condition='used' if status=='potential' else 'new',manufactured='unknown',usage='unknown',evidence='sample record',machine='retired pump' if status=='potential' else None)
-                c.execute('INSERT INTO stock VALUES(?,?)',(i,json.dumps(r)))
-def stocks(c):return [json.loads(r['data']) for r in c.execute('SELECT data FROM stock')]
-def save(c,r):c.execute('UPDATE stock SET data=? WHERE id=?',(json.dumps(r),r['id']))
+The application blueprint (application.py) implements the target workflows and
+is registered under /api. The small compatibility routes below preserve the
+starter API contract while using the new application data layer. Core engine
+code remains untouched in engine.py.
+"""
+from __future__ import annotations
+
+import os
+
+from flask import Flask, jsonify, request, session
+from werkzeug.security import generate_password_hash
+
+from application import (
+    api as application_api,
+    company_for_user,
+    core_plans,
+    db,
+    engine_rows,
+    logout_company,
+    now,
+    save_plan_results,
+    safe_hidden,
+)
+from schema import init_schema, connect
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "local-demo-only-change-me")
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
+init_schema()
+app.register_blueprint(application_api, url_prefix="/api")
+
+
 @app.before_request
-def auth():
-    if request.path.startswith('/api/') and request.path not in ['/api/login','/api/register'] and not session.get('user'):return jsonify(error='Login required'),401
-@app.post('/api/login')
-def login():
-    d=request.json
-    with db() as c:r=c.execute('SELECT * FROM users WHERE name=?',(d['name'],)).fetchone()
-    if not r or not check_password_hash(r['password'],d['password']) or not r['approved']:return jsonify(error='Invalid login or pending approval'),403
-    session['user']=r['name'];return jsonify(user=r['name'])
-@app.post('/api/register')
-def register():
-    d=request.json
-    if len(d.get('password',''))<8:return jsonify(error='Minimum 8 characters'),400
+def require_login():
+    # Application routes enforce their own auth; these are the legacy aliases.
+    public = {"/api/login", "/api/register", "/api/auth/login", "/api/auth/register"}
+    if request.path.startswith("/api/") and request.path not in public and not session.get("user"):
+        return jsonify(error="Login required"), 401
+    return None
+
+
+# --- Legacy-compatible aliases -------------------------------------------
+@app.post("/api/login")
+def legacy_login():
+    from application import login_company
+    return login_company()
+
+
+@app.post("/api/register")
+def legacy_register():
+    d = request.get_json(silent=True) or {}
+    name = str(d.get("name", "")).strip()
+    if not name:
+        return jsonify(error="Name is required"), 400
+    compat = {
+        "company_name": name,
+        "representative": name,
+        "email": str(d.get("email", "demo@partpulse.local")),
+        "phone": str(d.get("phone", "+91-00000-00000")),
+        "password": str(d.get("password", "")),
+        "business_type": str(d.get("business_type", "unknown")),
+        "gstin": str(d.get("gstin", "")),
+        "udyam": str(d.get("udyam", "")),
+    }
+    from application import register_company
+    # register_company reads request.json; temporarily substitute compatibility payload.
+    original = request._get_json_for_legacy if hasattr(request, "_get_json_for_legacy") else None
+    request.get_json = lambda *a, **k: compat  # type: ignore[assignment]
     try:
-        with db() as c:c.execute('INSERT INTO users VALUES(?,?,0)',(d['name'],generate_password_hash(d['password'])))
-    except sqlite3.IntegrityError:return jsonify(error='Already registered'),409
-    return jsonify(message='Pending demo admin approval')
-@app.post('/api/logout')
-def logout():session.clear();return jsonify(ok=True)
-@app.get('/api/dashboard')
-def dashboard():
-    u=session['user']
-    with db() as c:return jsonify(user=u,inventory=[r for r in stocks(c) if r['company']==u],orders=[dict(r) for r in c.execute('SELECT * FROM orders WHERE buyer=? OR seller=?',(u,u))],ranking=[dict(r) for r in c.execute('SELECT seller,count(*) AS votes FROM ratings GROUP BY seller ORDER BY votes DESC')],pending=[r['name'] for r in c.execute('SELECT name FROM users WHERE approved=0')] if u=='admin' else [])
-@app.post('/api/approve')
-def approve():
-    if session['user']!='admin':return jsonify(error='Forbidden'),403
-    with db() as c:c.execute('UPDATE users SET approved=1 WHERE name=?',(request.json['name'],))
-    return jsonify(ok=True)
-@app.post('/api/search')
-def search():
-    d=request.json
-    with db() as c:return jsonify(plans(stocks(c),d['part'],session['user'],max(0,float(d.get('rate',1000))),d.get('excluded',[])))
-@app.post('/api/confirm')
-def confirm():
-    d=request.json
-    with db() as c:
-        r=next((r for r in stocks(c) if r['id']==d['id'] and r['company']==session['user']),None)
-        if not r or not d.get('evidence'):return jsonify(error='Owner and inspection evidence required'),400
-        r.update(status='verified',evidence=d['evidence']);save(c,r)
-    return jsonify(ok=True)
-@app.post('/api/order')
-def order():
-    d=request.json;u=session['user']
-    if not d.get('engineer_approved'):return jsonify(error='Engineer approval required'),400
-    with db() as c:
-        c.execute('BEGIN IMMEDIATE'); rows=stocks(c); options=plans(rows,d['part'],u,1000)['plans']; p=next((p for p in options if p['source']==d['source'] and p['replacement']==d.get('replacement')),None)
-        if not p:return jsonify(error='Plan no longer available'),409
-        r=next(r for r in rows if r['id']==p['source']);r['qty']-=1;save(c,r)
-        if p['replacement']:
-            s=next(s for s in rows if s['id']==p['replacement']);s['qty']-=1;save(c,s)
-        cur=c.execute('INSERT INTO orders(buyer,seller,source,replacement,status,part) VALUES(?,?,?,?,?,?)',(u,r['company'],r['id'],p['replacement'],'reserved / demo paid',d['part']))
+        return register_company()
+    finally:
+        if original is not None:
+            request.get_json = original  # type: ignore[assignment]
+
+
+@app.post("/api/logout")
+def legacy_logout():
+    return logout_company()
+
+
+@app.post("/api/approve")
+def legacy_approve():
+    if session.get("role", "") != "admin" and session.get("user") != "admin":
+        return jsonify(error="Forbidden"), 403
+    name = str((request.get_json(silent=True) or {}).get("name", "")).strip()
+    conn = db()
+    try:
+        user = conn.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
+        if not user:
+            return jsonify(error="Account not found"), 404
+        conn.execute("UPDATE users SET approved=1 WHERE id=?", (user["id"],))
+        if user["company_id"]:
+            conn.execute("UPDATE companies SET approval_status='approved',verification_status='demo verified' WHERE id=?",
+                         (user["company_id"],))
+        conn.commit()
+        return jsonify(ok=True)
+    finally:
+        conn.close()
+
+
+@app.post("/api/confirm")
+def legacy_confirm():
+    d = request.get_json(silent=True) or {}
+    evidence = str(d.get("evidence", "")).strip()
+    if not evidence:
+        return jsonify(error="Owner and inspection evidence required"), 400
+    conn = db()
+    try:
+        user = conn.execute("SELECT * FROM users WHERE name=?", (session.get("user"),)).fetchone()
+        if not user:
+            return jsonify(error="Login required"), 401
+        part = conn.execute("SELECT * FROM parts WHERE id=? AND company_id=?",
+                            (int(d.get("id", 0) or 0), user["company_id"])).fetchone()
+        if not part:
+            return jsonify(error="Part not found or not owned by your company"), 404
+        conn.execute("UPDATE parts SET status='verified',evidence=?,updated_at=? WHERE id=?",
+                     (evidence, now(), part["id"]))
+        conn.commit()
+        return jsonify(ok=True)
+    finally:
+        conn.close()
+
+
+@app.post("/api/search")
+def legacy_search():
+    d = request.get_json(silent=True) or {}
+    part_model = str(d.get("part", "")).strip()
+    if not part_model:
+        return jsonify(error="part is required"), 400
+    try:
+        rate = max(0, float(d.get("rate", 1000)))
+    except (TypeError, ValueError):
+        return jsonify(error="rate must be a number"), 400
+    conn = db()
+    try:
+        result = core_plans(engine_rows(conn), part_model, session.get("user", ""), rate, d.get("excluded", []))
+        return jsonify(plans=result["plans"], hidden=safe_hidden(result.get("hidden", []), conn))
+    finally:
+        conn.close()
+
+
+@app.post("/api/order")
+def legacy_order():
+    d = request.get_json(silent=True) or {}
+    if not d.get("engineer_approved"):
+        return jsonify(error="Engineer approval required"), 400
+    conn = db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        user = conn.execute("SELECT * FROM users WHERE name=?", (session.get("user"),)).fetchone()
+        if not user:
+            conn.rollback()
+            return jsonify(error="Login required"), 401
+        part_model = str(d.get("part", "")).strip()
+        options = core_plans(engine_rows(conn), part_model, user["name"], 1000)["plans"]
+        selected = next((p for p in options if p["source"] == int(d.get("source", 0) or 0)
+                         and p["replacement"] == d.get("replacement")), None)
+        if not selected:
+            conn.rollback()
+            return jsonify(error="Plan no longer available"), 409
+        case = conn.execute(
+            "INSERT INTO recovery_cases(buyer_id,part_model,required_specs_json,machine_model,quantity,location,urgency,downtime_rate,status,created_at) "
+            "VALUES(?,?,?,?,1,'unknown','high',1000,'ordered',?)",
+            (user["id"], part_model, '{"model":"' + part_model + '"}', "unknown", now()),
+        )
+        saved = save_plan_results(conn, case.lastrowid, {"plans": [selected]})
+        plan_id = saved[0]["id"]
+        conn.execute("UPDATE recovery_plans SET status='reserved' WHERE id=?", (plan_id,))
+        source = conn.execute("SELECT * FROM parts WHERE id=?", (selected["source"],)).fetchone()
+        if not source or source["quantity"] <= source["reserve"]:
+            conn.rollback()
+            return jsonify(error="Stock no longer available"), 409
+        seller = conn.execute("SELECT id FROM users WHERE company_id=? AND role='company' LIMIT 1",
+                              (source["company_id"],)).fetchone()
+        if not seller:
+            conn.rollback()
+            return jsonify(error="Seller account not found"), 409
+        cur = conn.execute(
+            "INSERT INTO orders(plan_id,case_id,buyer_id,seller_id,seller_company_id,source_part_id,replacement_part_id,"
+            "status,amount,part_model,engineering_approved,created_at) VALUES(?,?,?,?,?,?,?,'reserved',?,?,1,?)",
+            (plan_id, case.lastrowid, user["id"], seller["id"], source["company_id"], source["id"],
+             selected.get("replacement"), selected["cost"], part_model, now()),
+        )
+        conn.execute("UPDATE parts SET quantity=quantity-1,updated_at=? WHERE id=?", (now(), source["id"]))
+        conn.commit()
         return jsonify(id=cur.lastrowid)
-@app.post('/api/order/<int:i>/status')
-def status(i):
-    u=session['user']; target=request.json['status']
-    with db() as c:
-        r=c.execute('SELECT * FROM orders WHERE id=?',(i,)).fetchone()
-        if not r:return jsonify(error='Not found'),404
-        allowed=(u==r['seller'] and (r['status'],target) in [('reserved / demo paid','dispatched'),('dispatched','delivered')]) or (u==r['buyer'] and r['status']=='delivered' and target in ['accepted','return requested'])
-        if not allowed:return jsonify(error='Invalid transition'),403
-        c.execute('UPDATE orders SET status=? WHERE id=?',(target,i))
-        if target=='accepted':c.execute('INSERT OR IGNORE INTO ratings VALUES(?,?)',(u,r['seller']))
-        if target=='return requested':return jsonify(recovery=plans(stocks(c),r['part'],u,1000,[r['source']]),refund='demo review pending')
-    return jsonify(ok=True)
-@app.route('/api/order/<int:i>/chat',methods=['GET','POST'])
-def chat(i):
-    with db() as c:
-        r=c.execute('SELECT * FROM orders WHERE id=?',(i,)).fetchone();u=session['user']
-        if not r or u not in [r['buyer'],r['seller']]:return jsonify(error='Forbidden'),403
-        if request.method=='POST':
-            if r['status'] in ['delivered','accepted','return requested']:return jsonify(error='Chat closed'),409
-            c.execute('INSERT INTO messages(order_id,sender,body) VALUES(?,?,?)',(i,u,str(request.json['body'])[:1000]))
-        return jsonify([dict(r) for r in c.execute('SELECT * FROM messages WHERE order_id=?',(i,))])
-init()
-if __name__=='__main__':app.run(port=5000)
+    except Exception:
+        conn.rollback()
+        return jsonify(error="Order creation failed"), 409
+    finally:
+        conn.close()
+
+
+@app.route("/api/order/<int:order_id>/chat", methods=["GET", "POST"])
+def legacy_chat(order_id):
+    from application import order_chat
+    return order_chat(order_id)
+
+
+@app.post("/api/order/<int:order_id>/status")
+def legacy_status(order_id):
+    d = request.get_json(silent=True) or {}
+    target = str(d.get("status", ""))
+    conn = db()
+    try:
+        order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+        if not order:
+            return jsonify(error="Not found"), 404
+        user = conn.execute("SELECT * FROM users WHERE name=?", (session.get("user"),)).fetchone()
+        seller_ok = user and user["id"] == order["seller_id"] and target in ("dispatched", "delivered")
+        buyer_ok = user and user["id"] == order["buyer_id"] and target in ("accepted", "return requested")
+        if not (seller_ok or buyer_ok):
+            return jsonify(error="Invalid transition"), 403
+        if target == "return requested":
+            from application import request_return
+            original = request.get_json
+            request.get_json = lambda *a, **k: {"reason": "incompatible", "evidence": "legacy status request"}  # type: ignore[assignment]
+            try:
+                return request_return(order_id)
+            finally:
+                request.get_json = original  # type: ignore[assignment]
+        conn.execute("UPDATE orders SET status=? WHERE id=?", (target, order_id))
+        if target == "accepted":
+            from application import order_view
+            return jsonify(order=order_view(conn, conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone(), user))
+        conn.commit()
+        return jsonify(ok=True)
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    app.run(port=int(os.environ.get("PORT", 5000)))
