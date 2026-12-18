@@ -1,0 +1,21 @@
+# Target schema (migration required; current starter uses users, stock JSON, orders, messages, ratings)
+Use SQLite foreign keys, transactions, migrations and UTC timestamps. One developer owns migrations.
+- companies(id, name, gstin, udyam, verification_status, representative, contact_verified, bank_status)
+- users(id, company_id, role, password_hash, active); roles admin, company, engineer, courier
+- machines(id, company_id, model, status, last_used, permission)
+- bom_components(id, machine_model, part_model, specs_json, manual_reference, verified)
+- parts(id, company_id, model, specs_json, quantity, reserve, criticality, safe_hours, maintenance_due, condition, manufacture_date, usage_hours, evidence, source, price, delivery_cost, eta, return_terms, status)
+- discovery_requests(id, requester_id, source_company_id, machine_id, part_model, response, evidence, status)
+- recovery_cases(id, buyer_id, required_specs, downtime_rate, status)
+- plans(id, case_id, kind, source_id, replacement_id, cost, eta, status)
+- approvals(id, plan_id, company_id, role, decision, timestamp)
+- reservations(id, plan_id, part_id, quantity, expires_at, status)
+- orders(id, plan_id, buyer_id, seller_id, part_id, linked_order_id, status, amount)
+- payments(id, order_id, amount, status, demo_reference)
+- shipments(id, order_id, courier_id, eta, charges, status, evidence, otp_hash)
+- messages(id, order_id, sender_id, body, attachment, timestamp)
+- returns(id, order_id, reason, evidence, status, refund_status)
+- recommendations(id, buyer_id, seller_id, order_id, rating, timestamp)
+- audit_logs(id, actor_id, action, entity_id, timestamp)
+- import_rows(id, company_id, raw_data, reviewed_data, status)
+Do not expose private company data through search responses. Store no real banking secrets. This is a proposed target, not the current database.

@@ -1,0 +1,2 @@
+# Friend — core-engine branch
+Read AGENTS.md and all referenced docs. Audit existing engine and tests. Implement in order: compatibility with required specs; verified hidden-source evidence state machine and BOM search; donor protection and conditional chain approvals; atomic reservations and expiry; linked orders and failure replanning; cost comparison; OCR identification if time. Own engine.py and core tests. Coordinate shared app.py and schema changes. Test each scenario in TEST_CASES.md. Do not rewrite frontend. Report actual completed, tested and pending work.

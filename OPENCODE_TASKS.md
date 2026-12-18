@@ -1,0 +1,2 @@
+# Application branch
+Read AGENTS.md and all referenced docs. Audit existing frontend and ordinary routes. Build responsive dashboard, registration/verification, catalogue/passport, emergency search and plan comparison, inventory import review, seller-managed shipment, assigned courier chat, demo payment/refund, return/replan UI, verified company ranking and admin audit. Connect real endpoints; show pending states for missing APIs. Coordinate app.py and schema changes with core developer. Test authorization and error states. No fake success or product demand forecasting.
