@@ -1,48 +1,79 @@
 :root {
-  --navy-950: #071825;
-  --navy-900: #0b2030;
-  --navy-800: #123043;
-  --navy-700: #1b4458;
-  --slate-700: #334155;
-  --slate-600: #475569;
-  --slate-500: #64748b;
-  --slate-300: #cbd5e1;
-  --slate-200: #e2e8f0;
-  --slate-100: #f1f5f9;
+  /* Fonts */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Neutrals */
   --white: #ffffff;
-  --teal-700: #0f766e;
-  --teal-600: #0d9488;
-  --teal-100: #ccfbf1;
+  --slate-100: #f1f5f9;
+  --slate-200: #e2e8f0;
+  --slate-300: #cbd5e1;
+  --slate-500: #64748b;
+  --slate-600: #475569;
+  --slate-700: #334155;
+
+  /* Navy */
+  --navy-800: #102a43;
+  --navy-900: #0f172a;
+  --navy-950: #071825;
+
+  /* Teal */
   --teal-50: #f0fdfa;
-  --blue-600: #2563eb;
-  --amber-500: #f59e0b;
-  --amber-100: #fef3c7;
-  --red-600: #dc2626;
-  --red-100: #fee2e2;
-  --green-600: #059669;
+  --teal-100: #ccfbf1;
+  --teal-600: #0d9488;
+  --teal-700: #0f766e;
+
+  /* Status colors */
   --green-100: #d1fae5;
+  --amber-100: #fef3c7;
+  --amber-500: #f59e0b;
+  --red-100: #fee2e2;
+  --red-600: #dc2626;
+
+  /* Layout */
   --radius: 12px;
-  --shadow: 0 10px 28px rgba(7, 24, 37, 0.08);
-  --border: 1px solid var(--slate-200);
+  --border: 1px solid #e2e8f0;
+  --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 
 * { box-sizing: border-box; }
 html, body, #root { margin: 0; min-height: 100%; }
+
 body {
   background: var(--slate-100);
   color: var(--navy-900);
-  font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
-  font-size: 15px;
-  line-height: 1.5;
+  font-family: var(--font-sans);
+  font-size: 14.5px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
-h1, h2, h3, h4 { margin: 0; color: var(--navy-950); line-height: 1.2; }
-h1 { font-size: clamp(26px, 3vw, 38px); letter-spacing: -0.02em; }
+
+h1, h2, h3, h4, h5, h6 {
+  margin: 0;
+  font-family: var(--font-sans);
+  color: var(--navy-950);
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+h1 { font-size: clamp(26px, 3vw, 38px); }
 h2 { font-size: 20px; }
 h3 { font-size: 17px; }
 h4 { font-size: 15px; margin-bottom: 8px; }
 p { margin: 6px 0; }
-a { color: var(--teal-700); }
-code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.88em; background: var(--slate-100); padding: 1px 4px; border-radius: 4px; }
+a { color: var(--teal-700); transition: color 0.25s ease; }
+a:hover { color: #14b8a6; }
+
+button, input, select, textarea { font-family: var(--font-sans); }
+code, pre, .mono { font-family: var(--font-mono); }
+code { font-size: 0.88em; background: var(--slate-100); padding: 1px 4px; border-radius: 4px; }
+
+/* Keeps numbers in tables, prices, and rankings neatly aligned */
+table, .pp-metric-pill, .pp-kpi-strip dd {
+  font-variant-numeric: tabular-nums;
+}
+
 .muted { color: var(--slate-600); }
 .unknown { color: var(--slate-500); font-style: italic; }
 .eyebrow { display: block; color: var(--teal-700); font-size: 11px; font-weight: 800; letter-spacing: 0.12em; text-transform: uppercase; margin-bottom: 6px; }
@@ -90,7 +121,17 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .auth-demo p { font-size: 13px; color: var(--slate-600); }
 
 /* Buttons and forms */
-.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; font: inherit; font-weight: 700; transition: background 0.15s ease, border-color 0.15s ease; }
+button {
+  transition: transform 0.25s ease, box-shadow 0.25s ease, background-color 0.25s ease;
+}
+button:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.15);
+}
+button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; font: inherit; font-weight: 700; transition: background 0.15s ease, border-color 0.15s ease, transform 0.2s ease, box-shadow 0.2s ease; }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn-md { padding: 9px 14px; }
 .btn-sm { padding: 6px 10px; font-size: 13px; }
@@ -170,7 +211,7 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .sidebar-account small { color: #94a3b8; font-size: 12px; }
 .sidebar nav { padding: 14px 10px; display: flex; flex-direction: column; gap: 4px; flex: 1; overflow-y: auto; }
 .sidebar nav button { display: flex; align-items: center; gap: 12px; padding: 11px 12px; background: transparent; border: 0; border-radius: 8px; color: #cbd5e1; text-align: left; cursor: pointer; font: inherit; }
-.sidebar nav button:hover { background: rgba(255,255,255,0.08); }
+.sidebar nav button:hover { background: rgba(255,255,255,0.08); transform: none; box-shadow: none; }
 .sidebar nav button.active { background: var(--teal-700); color: var(--white); }
 .sidebar-footer { padding: 16px 20px; border-top: 1px solid rgba(255,255,255,0.08); color: #94a3b8; font-size: 12px; }
 .demo-tag { display: inline-block; padding: 3px 8px; border-radius: 999px; background: rgba(94,234,212,0.15); color: #5eead4; font-weight: 800; letter-spacing: 0.08em; }

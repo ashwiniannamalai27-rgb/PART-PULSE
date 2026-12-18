@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Building2, LockKeyhole, ShieldCheck, UserRound } from 'lucide-react'
+import { Building2, Eye, EyeOff, LockKeyhole, ShieldCheck, UserRound } from 'lucide-react'
 import { api } from '../api.js'
 import { Button, Field, Input, InfoBanner, Select, Textarea } from '../components/ui.jsx'
 
@@ -9,7 +9,9 @@ export default function Auth({ mode, setMode, onAuthenticated, onHome }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
-  const [login, setLogin] = useState({ name: 'Factory A', password: 'demo1234' })
+  const [showLoginPassword, setShowLoginPassword] = useState(false)
+  const [showRegisterPassword, setShowRegisterPassword] = useState(false)
+  const [login, setLogin] = useState({ name: 'Factory A', password: '' })
   const [form, setForm] = useState({
     company_name: '', business_type: 'factory', registration_number: '', gstin: '', udyam: '',
     representative: '', email: '', phone: '', address: '', password: '',
@@ -64,7 +66,37 @@ export default function Auth({ mode, setMode, onAuthenticated, onHome }) {
               <datalist id="demo-accounts">{demoAccounts.map((name) => <option key={name} value={name} />)}</datalist>
             </Field>
             <Field label="Password" required>
-              <Input type="password" value={login.password} onChange={(e) => setLogin({ ...login, password: e.target.value })} required autoComplete="current-password" />
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <Input
+                  type={showLoginPassword ? 'text' : 'password'}
+                  value={login.password}
+                  onChange={(e) => setLogin({ ...login, password: e.target.value })}
+                  placeholder="Enter your password"
+                  required
+                  autoComplete="current-password"
+                  style={{ paddingRight: '42px' }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowLoginPassword((prev) => !prev)}
+                  aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                  style={{
+                    position: 'absolute',
+                    right: '8px',
+                    background: 'none',
+                    border: 0,
+                    padding: '4px',
+                    cursor: 'pointer',
+                    color: 'var(--slate-500)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    boxShadow: 'none',
+                    transform: 'none',
+                  }}
+                >
+                  {showLoginPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+                </button>
+              </div>
             </Field>
             <Button type="submit" size="lg" disabled={busy} icon={LockKeyhole}>{busy ? 'Signing in…' : 'Sign in'}</Button>
             <p className="auth-switch">New company? <button type="button" className="link-btn" onClick={() => setMode('register')}>Register here</button></p>
@@ -82,7 +114,40 @@ export default function Auth({ mode, setMode, onAuthenticated, onHome }) {
             <Field label="Contact email" required><Input type="email" value={form.email} onChange={change('email')} required /></Field>
             <Field label="Phone" required><Input value={form.phone} onChange={change('phone')} required /></Field>
             <Field label="Company address" className="span-2"><Textarea rows={2} value={form.address} onChange={change('address')} /></Field>
-            <Field label="Password" required hint="Minimum 8 characters" className="span-2"><Input type="password" minLength={8} value={form.password} onChange={change('password')} required autoComplete="new-password" /></Field>
+            <Field label="Password" required hint="Minimum 8 characters" className="span-2">
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <Input
+                  type={showRegisterPassword ? 'text' : 'password'}
+                  minLength={8}
+                  value={form.password}
+                  onChange={change('password')}
+                  placeholder="Minimum 8 characters"
+                  required
+                  autoComplete="new-password"
+                  style={{ paddingRight: '42px' }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowRegisterPassword((prev) => !prev)}
+                  aria-label={showRegisterPassword ? 'Hide password' : 'Show password'}
+                  style={{
+                    position: 'absolute',
+                    right: '8px',
+                    background: 'none',
+                    border: 0,
+                    padding: '4px',
+                    cursor: 'pointer',
+                    color: 'var(--slate-500)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    boxShadow: 'none',
+                    transform: 'none',
+                  }}
+                >
+                  {showRegisterPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+                </button>
+              </div>
+            </Field>
             <div className="span-2"><Button type="submit" size="lg" disabled={busy} icon={ShieldCheck}>{busy ? 'Submitting…' : 'Submit registration'}</Button></div>
             <p className="auth-switch span-2">Already registered? <button type="button" className="link-btn" onClick={() => setMode('login')}>Sign in</button></p>
           </form>
@@ -90,7 +155,7 @@ export default function Auth({ mode, setMode, onAuthenticated, onHome }) {
 
         <div className="auth-demo">
           <UserRound size={16} />
-          <div><strong>Demo accounts</strong><p>{demoAccounts.join(', ')} · password <code>demo1234</code>. New registrations require admin approval.</p></div>
+          <div><strong>Demo accounts</strong><p>{demoAccounts.join(', ')}. New registrations require admin approval.</p></div>
         </div>
         <InfoBanner>Demo integrations: contact OTP, bank status and government checks are simulated. Do not enter real banking credentials or secret business data.</InfoBanner>
       </div>

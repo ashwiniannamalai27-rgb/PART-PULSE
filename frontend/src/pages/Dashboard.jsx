@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
-import { AlertTriangle, ArrowRight, Banknote, Boxes, ClipboardList, PackageCheck, PackageX, RotateCcw, ShieldCheck, Truck, Wallet } from 'lucide-react'
+import { AlertTriangle, ArrowRight, Banknote, Boxes, Building2, ClipboardList, PackageCheck, RotateCcw, ShieldCheck, Truck, Wallet } from 'lucide-react'
 import { api, formatDateTime, formatMoney } from '../api.js'
-import { Badge, Button, EmptyState, Field, InfoBanner, Input, Section, StatCard, StatusPill } from '../components/ui.jsx'
+import { Button, EmptyState, Field, InfoBanner, Input, Section, StatCard, StatusPill } from '../components/ui.jsx'
 
 export default function Dashboard({ data, refresh, onNavigate, notify }) {
   const [otp, setOtp] = useState('')
@@ -10,6 +10,10 @@ export default function Dashboard({ data, refresh, onNavigate, notify }) {
   const [error, setError] = useState('')
   const isAdmin = data.role === 'admin'
   const metrics = data.metrics || {}
+
+  const verificationStatus = (data.company?.verification_status || 'pending').toLowerCase()
+  const isVerified = verificationStatus === 'demo verified'
+  const isRejected = verificationStatus === 'rejected'
 
   async function run(action, success) {
     setBusy(true); setError('')
@@ -28,17 +32,23 @@ export default function Dashboard({ data, refresh, onNavigate, notify }) {
     return (
       <div className="page-stack">
         <div className="page-heading">
-          <div><span className="eyebrow">ADMIN CONTROL ROOM</span><h1>Platform oversight</h1><p className="muted">Verification, monitoring and audit across the demo network.</p></div>
+          <div>
+            <span className="eyebrow">ADMIN CONTROL ROOM</span>
+            <h1>Platform oversight</h1>
+            <p className="muted">Verification, monitoring and audit across the demo network.</p>
+          </div>
           <Button icon={ClipboardList} onClick={() => onNavigate('admin')}>Open admin console</Button>
         </div>
         <div className="stat-grid">
-          <StatCard icon={BuildingIcon} label="Companies" value={data.companies?.length ?? 0} />
+          <StatCard icon={Building2} label="Companies" value={data.companies?.length ?? 0} />
           <StatCard icon={ShieldCheck} label="Pending approvals" value={data.pending_companies?.length ?? 0} tone="warning" />
           <StatCard icon={ClipboardList} label="Orders monitored" value={data.orders?.length ?? 0} />
           <StatCard icon={AlertTriangle} label="Open disputes" value={(data.disputes?.length ?? 0) + (data.complaints?.length ?? 0)} tone="danger" />
         </div>
         <Section title="Recent platform activity" subtitle="Audit entries are appended by application actions.">
-          <pre className="log-view">{(data.audit || []).slice(0, 12).map((row) => `${formatDateTime(row.created_at)} · ${row.actor_name} · ${row.action}`).join('\n') || 'No audit entries yet.'}</pre>
+          <pre className="log-view">
+            {(data.audit || []).slice(0, 12).map((row) => `${formatDateTime(row.created_at)} · ${row.actor_name} · ${row.action}`).join('\n') || 'No audit entries yet.'}
+          </pre>
         </Section>
       </div>
     )
@@ -125,19 +135,52 @@ export default function Dashboard({ data, refresh, onNavigate, notify }) {
         </Section>
       </div>
 
-      <Section title="Demo verification panel" subtitle="Simulated checks. Never enter real bank credentials.">
-        <div className="verification-grid">
-          <Button variant="secondary" disabled={busy} onClick={() => run(() => api.post('verification/demo-government', {}), 'Government check simulated.')} icon={ShieldCheck}>Simulate GSTIN / Udyam check</Button>
-          <Button variant="secondary" disabled={busy} onClick={async () => {
-            try { const result = await api.post('verification/demo-otp', {}); setDemoOtp(result.otp); notify('Demo OTP generated — shown on screen only.'); } catch (err) { setError(err.message); }
-          }}>Generate demo contact OTP</Button>
-          <Field label="Demo OTP"><Input inputMode="numeric" value={otp} onChange={(e) => setOtp(e.target.value)} placeholder={demoOtp || '6-digit code'} /></Field>
-          <Button variant="secondary" disabled={busy || !otp} onClick={() => run(() => api.post('verification/demo-otp/confirm', { otp }), 'Contact verified in demo mode.')}>Confirm OTP</Button>
-          <Button variant="secondary" disabled={busy} onClick={() => run(() => api.post('verification/demo-bank', { status: 'verified' }), 'Bank status simulated; no credentials collected.')} icon={Banknote}>Simulate bank status</Button>
+      {isVerified ? (
+        <div className="banner banner-success" role="status">
+          <span><strong>Company verified</strong> — GSTIN/Udyam, contact OTP, and bank status checks are complete in demo mode.</span>
+          <ShieldCheck size={18} />
         </div>
-      </Section>
+      ) : isRejected ? (
+        <div className="banner banner-error" role="alert">
+          <span><strong>Verification rejected</strong> — Please review your registration details or contact the admin to re-apply.</span>
+          <AlertTriangle size={18} />
+        </div>
+      ) : (
+        <Section
+          title="Complete your verification"
+          subtitle="Status: Pending. Simulated checks required for trust badge and demo onboarding. Never enter real bank credentials."
+        >
+          <div className="verification-grid">
+            <Button variant="secondary" disabled={busy} onClick={() => run(() => api.post('verification/demo-government', {}), 'Government check simulated.')} icon={ShieldCheck}>
+              Simulate GSTIN / Udyam check
+            </Button>
+            <Button variant="secondary" disabled={busy} onClick={async () => {
+              try {
+                const result = await api.post('verification/demo-otp', {})
+                setDemoOtp(result.otp)
+                notify(`Demo OTP generated: ${result.otp}`)
+              } catch (err) {
+                setError(err.message)
+              }
+            }}>
+              Generate demo contact OTP
+            </Button>
+            <Field label="Demo OTP" hint={demoOtp ? `Generated code: ${demoOtp}` : undefined}>
+              <Input inputMode="numeric" value={otp} onChange={(e) => setOtp(e.target.value)} placeholder={demoOtp || '6-digit code'} />
+            </Field>
+            <Button variant="secondary" disabled={busy || !otp} onClick={() => run(async () => {
+              await api.post('verification/demo-otp/confirm', { otp })
+              setOtp('')
+              setDemoOtp('')
+            }, 'Contact verified in demo mode.')}>
+              Confirm OTP
+            </Button>
+            <Button variant="secondary" disabled={busy} onClick={() => run(() => api.post('verification/demo-bank', { status: 'verified' }), 'Bank status simulated; no credentials collected.')} icon={Banknote}>
+              Simulate bank status
+            </Button>
+          </div>
+        </Section>
+      )}
     </div>
   )
 }
-
-function BuildingIcon() { return <ShieldCheck size={18} /> }
