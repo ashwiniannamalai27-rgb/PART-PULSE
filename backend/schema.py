@@ -372,7 +372,7 @@ def seed(conn):
 
     def part(cid, model, qty, reserve, cond="new", status="active", specs=None, **extra):
         fields = dict(
-            company_id=cid, model=model, name=model, specs_json=json.dumps(specs or {"model": model}),
+            company_id=cid, model=model, name=extra.get("name", model), specs_json=json.dumps(specs or {"model": model}),
             quantity=qty, reserve=reserve, criticality=extra.get("criticality", "normal"),
             safe_hours=extra.get("safe_hours", 12), maintenance_due=extra.get("maintenance_due", "unknown"),
             condition=cond, manufacture_date=extra.get("manufacture_date", "unknown"),
@@ -386,12 +386,49 @@ def seed(conn):
         placeholders = ",".join("?" for _ in fields)
         return conn.execute(f"INSERT INTO parts({cols}) VALUES({placeholders})", tuple(fields.values())).lastrowid
 
+    # Private / reserve-only & potential leads (not shown in public catalogue)
     part(fb, "BR6205", 1, 1, cond="used", criticality="critical", safe_hours=8,
          evidence="owner consent recorded for emergency chain use; last spare", source="last spare")
-    part(fc, "BR6205", 20, 1, cond="new", evidence="owner consent recorded for surplus stock", source="surplus stock")
     part(rs, "PUMP-X", 1, 0, cond="used", status="potential", specs={"model": "PUMP-X", "type": "pump assembly"},
          evidence="owner permission not yet confirmed", source="retired machine", safe_hours=6)
-    part(fc, "BELT-A", 4, 1, cond="new", evidence="owner consent recorded for surplus stock", source="surplus stock")
+
+    # Published marketplace parts (status='active' and quantity > reserve)
+    part(fc, "BR6205", 20, 1, cond="new", name="Ball Bearing 6205",
+         price=850, eta_hours=4,
+         evidence="owner consent recorded for surplus stock", source="surplus stock")
+    part(fa, "BR6208-ROLLER", 10, 2, cond="unused old stock", name="Roller Bearing 6208",
+         price=1350, eta_hours=6,
+         evidence="owner consent recorded for surplus stock", source="surplus stock")
+    part(fc, "BELT-A", 4, 1, cond="new", name="Industrial V-Belt A-Section",
+         price=850, eta_hours=4,
+         evidence="owner consent recorded for surplus stock", source="surplus stock")
+    part(fb, "BELT-TIMING-HTD", 8, 2, cond="new", name="HTD Timing Belt 8M",
+         price=1100, eta_hours=5,
+         evidence="owner consent recorded for surplus stock", source="surplus stock")
+    part(fc, "GEAR-400", 6, 1, cond="new", name="Industrial Spur Gear 40T",
+         price=1450, eta_hours=5, specs={"model": "GEAR-400", "type": "spur gear"},
+         evidence="owner consent recorded for surplus stock", source="surplus stock")
+    part(fa, "SPROCKET-24T", 9, 2, cond="new", name="Duplex Roller Sprocket 24T",
+         price=1600, eta_hours=4, specs={"model": "SPROCKET-24T", "type": "sprocket"},
+         evidence="owner consent recorded for surplus stock", source="surplus stock")
+    part(fa, "GEARBOX-120", 3, 1, cond="unused old stock", name="Helical Gearbox Assembly",
+         price=12500, eta_hours=8, specs={"model": "GEARBOX-120", "type": "helical gearbox"},
+         evidence="owner consent recorded for surplus stock", source="surplus stock")
+    part(fb, "GEARBOX-WORM-50", 2, 0, cond="refurbished", name="Worm Gearbox NMRV-50",
+         price=7800, eta_hours=7, specs={"model": "GEARBOX-WORM-50", "type": "worm gearbox"},
+         evidence="owner consent recorded for surplus stock", source="surplus stock")
+    part(fa, "HYD-PUMP-20", 4, 1, cond="refurbished", name="Hydraulic Gear Pump 20cc",
+         price=6800, eta_hours=6, specs={"model": "HYD-PUMP-20", "type": "hydraulic pump"},
+         evidence="owner consent recorded for surplus stock", source="surplus stock")
+    part(fc, "CENT-PUMP-100", 3, 1, cond="new", name="Centrifugal Coolant Pump",
+         price=5400, eta_hours=5, specs={"model": "CENT-PUMP-100", "type": "coolant pump"},
+         evidence="owner consent recorded for surplus stock", source="surplus stock")
+    part(fb, "MOTOR-SRV-5", 3, 1, cond="new", name="AC Servo Motor 5kW",
+         price=18500, eta_hours=10, specs={"model": "MOTOR-SRV-5", "type": "servo motor"},
+         evidence="owner consent recorded for surplus stock", source="surplus stock")
+    part(fc, "SPARE-KIT-01", 8, 2, cond="new", name="Industrial Maintenance Spare Kit",
+         price=2200, eta_hours=4, specs={"model": "SPARE-KIT-01", "type": "maintenance kit"},
+         evidence="owner consent recorded for surplus stock", source="surplus stock")
 
     conn.execute(
         "INSERT INTO machines(company_id,model,serial_number,status,last_used,owner_permission,created_at) VALUES(?,?,?,?,?,?,?)",

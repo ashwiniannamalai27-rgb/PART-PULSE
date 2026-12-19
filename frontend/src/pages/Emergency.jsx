@@ -19,6 +19,7 @@ export default function Emergency({ session, initialCaseId, initialPartModel, in
   const [result, setResult] = useState(null)
   const [chains, setChains] = useState([])
   const [discovery, setDiscovery] = useState([])
+  const [discoveryInputs, setDiscoveryInputs] = useState({})
   const [identifyText, setIdentifyText] = useState('')
   const [identified, setIdentified] = useState(null)
   const [approvals, setApprovals] = useState({})
@@ -105,6 +106,27 @@ export default function Emergency({ session, initialCaseId, initialPartModel, in
       setIdentified(data)
       if (data.candidates?.length) setForm((previous) => ({ ...previous, part_model: data.candidates[0].model }))
     } catch (err) { setError(err.message) } finally { setBusy(false); event.target.value = '' }
+  }
+
+  function updateDiscoveryInput(requestId, key, value) {
+    setDiscoveryInputs((previous) => ({
+      ...previous,
+      [requestId]: { ...(previous[requestId] || {}), [key]: value },
+    }))
+  }
+
+  async function updateDiscovery(requestId, action, payload, success) {
+    setBusy(true); setError('')
+    try {
+      await api.post(`discovery/${requestId}/${action}`, payload)
+      const data = await api.get('discovery')
+      setDiscovery(data.requests || [])
+      if (success) notify(success)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
   }
 
   function approvalState(planId, role) {
@@ -237,10 +259,36 @@ export default function Emergency({ session, initialCaseId, initialPartModel, in
             {discovery.map((request) => (
               <div className="list-row" key={request.id}>
                 <div><strong>{request.part_model}</strong><p className="muted">Request #{request.id} · response: {request.response}</p></div>
-                <div className="row-right">
-                  <StatusPill status={request.status} />
-                  {sourceIsMine(request) && <Button size="sm" variant="secondary" disabled={busy} onClick={() => act(() => api.post(`discovery/${request.id}/respond`, { response: 'needs check', evidence: 'Owner review requested' }), 'Owner response recorded.')}>Mark needs check</Button>}
-                </div>
+                <div className="row-right"><StatusPill status={request.status} /></div>
+                {sourceIsMine(request) && ['pending', 'responded'].includes(request.status) && (
+                  <div className="form-stack">
+                    <Field label="Owner response evidence (demo)">
+                      <Input value={discoveryInputs[request.id]?.responseEvidence || ''} onChange={(event) => updateDiscoveryInput(request.id, 'responseEvidence', event.target.value)} placeholder="Synthetic demo evidence reference" />
+                    </Field>
+                    <div className="button-row">
+                      <Button size="sm" variant="secondary" disabled={busy} onClick={() => updateDiscovery(request.id, 'respond', { response: 'needs check', evidence: discoveryInputs[request.id]?.responseEvidence || 'Synthetic demo owner review requested' }, 'Owner response recorded.')}>Mark needs check</Button>
+                      <Button size="sm" variant="secondary" disabled={busy || !discoveryInputs[request.id]?.responseEvidence} onClick={() => updateDiscovery(request.id, 'respond', { response: 'available', evidence: discoveryInputs[request.id]?.responseEvidence }, 'Potential source response recorded; verification is still required.')}>Mark available</Button>
+                      <Button size="sm" variant="ghost" disabled={busy} onClick={() => updateDiscovery(request.id, 'respond', { response: 'not available' }, 'Source marked unavailable.')}>Not available</Button>
+                    </div>
+                  </div>
+                )}
+                {sourceIsMine(request) && request.response === 'available' && request.status === 'awaiting verification' && (
+                  <div className="form-stack">
+                    <Field label="Physical inspection evidence (demo)">
+                      <Input value={discoveryInputs[request.id]?.physicalEvidence || ''} onChange={(event) => updateDiscoveryInput(request.id, 'physicalEvidence', event.target.value)} placeholder="Synthetic demo evidence reference" />
+                    </Field>
+                    <label className="check-row"><input type="checkbox" checked={Boolean(discoveryInputs[request.id]?.inspectionPassed)} onChange={(event) => updateDiscoveryInput(request.id, 'inspectionPassed', event.target.checked)} /> Inspection recorded (demo)</label>
+                    <label className="check-row"><input type="checkbox" checked={Boolean(discoveryInputs[request.id]?.ownerApproved)} onChange={(event) => updateDiscoveryInput(request.id, 'ownerApproved', event.target.checked)} /> Owner permission recorded</label>
+                    <Button size="sm" variant="secondary" disabled={busy || !discoveryInputs[request.id]?.physicalEvidence || !discoveryInputs[request.id]?.inspectionPassed || !discoveryInputs[request.id]?.ownerApproved} onClick={() => updateDiscovery(request.id, 'verify', { part_id: request.part_id, physical_evidence: discoveryInputs[request.id]?.physicalEvidence, inspection_passed: true, owner_approved: true }, 'Owner verification recorded; independent engineer approval is still required.')}>Submit owner verification</Button>
+                  </div>
+                )}
+                {request.status === 'awaiting engineer approval' && session?.role === 'engineer' && (
+                  <div className="button-row">
+                    <Button size="sm" variant="secondary" disabled={busy} onClick={() => updateDiscovery(request.id, 'approve', { decision: 'approve' }, 'Engineer approval recorded; source activation follows server validation.')}>Approve compatibility</Button>
+                    <Button size="sm" variant="ghost" disabled={busy} onClick={() => updateDiscovery(request.id, 'approve', { decision: 'reject' }, 'Engineer rejected this potential source.')}>Reject</Button>
+                  </div>
+                )}
+                {request.status === 'awaiting engineer approval' && session?.role !== 'engineer' && <p className="muted">Owner evidence is recorded. Awaiting separate Engineer Demo review.</p>}
               </div>
             ))}
           </div>
