@@ -1,4 +1,7 @@
 demo.db
+*.db
 __pycache__/
 node_modules/
 .env
+frontend/dist/
+backend/uploads/
