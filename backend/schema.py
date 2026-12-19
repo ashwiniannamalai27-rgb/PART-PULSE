@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS companies (
   email TEXT DEFAULT '',
   phone TEXT DEFAULT '',
   address TEXT DEFAULT '',
+  manufactured_products_json TEXT DEFAULT '[]',
+  industrial_use_cases_json TEXT DEFAULT '[]',
   verification_status TEXT DEFAULT 'pending',
   contact_verified INTEGER DEFAULT 0,
   bank_status TEXT DEFAULT 'not started',
@@ -139,11 +141,19 @@ CREATE TABLE IF NOT EXISTS part_history (
 CREATE TABLE IF NOT EXISTS discovery_requests (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   requester_id INTEGER REFERENCES users(id),
+  case_id INTEGER REFERENCES recovery_cases(id),
   source_company_id INTEGER REFERENCES companies(id),
   machine_id INTEGER REFERENCES machines(id),
+  part_id INTEGER REFERENCES parts(id),
   part_model TEXT NOT NULL,
   response TEXT DEFAULT 'awaiting confirmation',
   evidence TEXT DEFAULT '',
+  physical_evidence TEXT DEFAULT '',
+  inspection_passed INTEGER DEFAULT 0,
+  compatibility_passed INTEGER DEFAULT 0,
+  owner_approved INTEGER DEFAULT 0,
+  engineer_approved INTEGER DEFAULT 0,
+  engineer_actor_id INTEGER REFERENCES users(id),
   status TEXT DEFAULT 'pending',
   created_at TEXT DEFAULT ''
 );
@@ -203,6 +213,9 @@ CREATE TABLE IF NOT EXISTS orders (
   status TEXT DEFAULT 'reserved',
   amount REAL DEFAULT 0,
   part_model TEXT DEFAULT '',
+  quantity INTEGER DEFAULT 1,
+  machine_model TEXT DEFAULT '',
+  delivery_address TEXT DEFAULT '',
   engineering_approved INTEGER DEFAULT 1,
   created_at TEXT DEFAULT ''
 );
@@ -406,6 +419,35 @@ def _tables(conn):
     return {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
+def _migrate_application_columns(conn):
+    additions = {
+        "companies": {
+            "manufactured_products_json": "TEXT DEFAULT '[]'",
+            "industrial_use_cases_json": "TEXT DEFAULT '[]'",
+        },
+        "discovery_requests": {
+            "case_id": "INTEGER REFERENCES recovery_cases(id)",
+            "part_id": "INTEGER REFERENCES parts(id)",
+            "physical_evidence": "TEXT DEFAULT ''",
+            "inspection_passed": "INTEGER DEFAULT 0",
+            "compatibility_passed": "INTEGER DEFAULT 0",
+            "owner_approved": "INTEGER DEFAULT 0",
+            "engineer_approved": "INTEGER DEFAULT 0",
+            "engineer_actor_id": "INTEGER REFERENCES users(id)",
+        },
+        "orders": {
+            "quantity": "INTEGER DEFAULT 1",
+            "machine_model": "TEXT DEFAULT ''",
+            "delivery_address": "TEXT DEFAULT ''",
+        },
+    }
+    for table, columns in additions.items():
+        existing = _columns(conn, table)
+        for column, definition in columns.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def _migrate_legacy(conn):
     """Upgrade the starter's users/stock/orders tables without deleting data.
 
@@ -517,6 +559,7 @@ def init_schema(db_path: str | None = None):
     try:
         migrated = _migrate_legacy(conn)
         conn.executescript(SCHEMA)
+        _migrate_application_columns(conn)
         seed(conn)
         conn.commit()
     finally:

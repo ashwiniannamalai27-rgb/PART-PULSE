@@ -68,6 +68,7 @@ export default function Catalogue({ notify, onNavigate, onRequireLogin, session,
   const [machine, setMachine] = useState('')
   const [address, setAddress] = useState('')
   const [loading, setLoading] = useState(false)
+  const [purchaseBusy, setPurchaseBusy] = useState(false)
   const [error, setError] = useState('')
   const [showFilters, setShowFilters] = useState(false)
 
@@ -133,6 +134,27 @@ export default function Catalogue({ notify, onNavigate, onRequireLogin, session,
     setQuantity('1')
     setMachine('')
     setAddress('')
+  }
+
+  async function submitPurchaseRequest() {
+    if (!selectedPart || !validQuantity) return
+    setPurchaseBusy(true)
+    setError('')
+    try {
+      await api.post('purchase-requests', {
+        part_id: selectedPart.id,
+        quantity: Number(quantity),
+        machine_model: machine,
+        delivery_address: address,
+      })
+      notify('Purchase request sent to the supplier. Stock is not reserved until approved.')
+      setSelectedPart(null)
+      onNavigate('orders')
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setPurchaseBusy(false)
+    }
   }
 
   const validQuantity =
@@ -607,16 +629,14 @@ export default function Catalogue({ notify, onNavigate, onRequireLogin, session,
             </div>
 
             <div className="banner banner-info">
-              Purchase preview only. No stock is reserved
-              and no order is created. Compatibility,
-              seller approval and availability must be
-              verified before purchase.
+              This submits a purchase request to the supplier. Stock is not reserved until they approve current availability.
             </div>
 
             <div className="button-row">
 
               <Button
                 variant="secondary"
+                disabled={purchaseBusy}
                 onClick={() => setSelectedPart(null)}
               >
                 Cancel
@@ -624,12 +644,10 @@ export default function Catalogue({ notify, onNavigate, onRequireLogin, session,
 
               <Button
                 icon={ArrowRight}
-                onClick={() => {
-                  setSelectedPart(null)
-                  onNavigate('emergency')
-                }}
+                disabled={purchaseBusy || !validQuantity}
+                onClick={submitPurchaseRequest}
               >
-                Open recovery workspace
+                {purchaseBusy ? 'Sending request…' : 'Send purchase request'}
               </Button>
 
             </div>

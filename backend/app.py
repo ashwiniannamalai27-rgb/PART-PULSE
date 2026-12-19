@@ -111,25 +111,7 @@ def legacy_approve():
 
 @app.post("/api/confirm")
 def legacy_confirm():
-    d = request.get_json(silent=True) or {}
-    evidence = str(d.get("evidence", "")).strip()
-    if not evidence:
-        return jsonify(error="Owner and inspection evidence required"), 400
-    conn = db()
-    try:
-        user = conn.execute("SELECT * FROM users WHERE name=?", (session.get("user"),)).fetchone()
-        if not user:
-            return jsonify(error="Login required"), 401
-        part = conn.execute("SELECT * FROM parts WHERE id=? AND company_id=?",
-                            (int(d.get("id", 0) or 0), user["company_id"])).fetchone()
-        if not part:
-            return jsonify(error="Part not found or not owned by your company"), 404
-        conn.execute("UPDATE parts SET status='verified',evidence=?,updated_at=? WHERE id=?",
-                     (evidence, now(), part["id"]))
-        conn.commit()
-        return jsonify(ok=True)
-    finally:
-        conn.close()
+    return jsonify(error="Evidence alone cannot publish potential stock; use targeted discovery verification and independent engineer approval."), 409
 
 
 @app.post("/api/search")
@@ -169,6 +151,9 @@ def legacy_order():
         if not selected:
             conn.rollback()
             return jsonify(error="Plan no longer available"), 409
+        if selected["replacement"] is not None:
+            conn.rollback()
+            return jsonify(error="Conditional plans require the current approval and reservation workflow."), 409
         case = conn.execute(
             "INSERT INTO recovery_cases(buyer_id,part_model,required_specs_json,machine_model,quantity,location,urgency,downtime_rate,status,created_at) "
             "VALUES(?,?,?,?,1,'unknown','high',1000,'ordered',?)",
@@ -178,10 +163,15 @@ def legacy_order():
         plan_id = saved[0]["id"]
         conn.execute("UPDATE recovery_plans SET status='reserved' WHERE id=?", (plan_id,))
         source = conn.execute("SELECT * FROM parts WHERE id=?", (selected["source"],)).fetchone()
-        if not source or source["quantity"] <= source["reserve"]:
+        held = conn.execute(
+            "SELECT COALESCE(SUM(quantity),0) AS quantity FROM reservations "
+            "WHERE part_id=? AND status='active' AND (expires_at='' OR expires_at>?)",
+            (selected["source"], now()),
+        ).fetchone()["quantity"]
+        if not source or source["status"] not in {"active", "verified"} or source["quantity"] - source["reserve"] - held < 1:
             conn.rollback()
             return jsonify(error="Stock no longer available"), 409
-        seller = conn.execute("SELECT id FROM users WHERE company_id=? AND role='company' LIMIT 1",
+        seller = conn.execute("SELECT id FROM users WHERE company_id=? AND role='company' AND approved=1 AND active=1 LIMIT 1",
                               (source["company_id"],)).fetchone()
         if not seller:
             conn.rollback()
@@ -192,7 +182,13 @@ def legacy_order():
             (plan_id, case.lastrowid, user["id"], seller["id"], source["company_id"], source["id"],
              selected.get("replacement"), selected["cost"], part_model, now()),
         )
-        conn.execute("UPDATE parts SET quantity=quantity-1,updated_at=? WHERE id=?", (now(), source["id"]))
+        changed = conn.execute(
+            "UPDATE parts SET quantity=quantity-1,updated_at=? WHERE id=? AND quantity-reserve>=?",
+            (now(), source["id"], held + 1),
+        )
+        if changed.rowcount != 1:
+            conn.rollback()
+            return jsonify(error="Stock no longer available"), 409
         conn.commit()
         return jsonify(id=cur.lastrowid)
     except Exception:

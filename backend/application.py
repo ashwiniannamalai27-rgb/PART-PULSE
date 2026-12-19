@@ -7,7 +7,6 @@ authorization and demo integrations.
 from __future__ import annotations
 
 import csv
-import difflib
 import hashlib
 import io
 import json
@@ -22,7 +21,14 @@ from flask import Blueprint, jsonify, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
-from engine import compatible, plans as core_plans
+from engine import (
+    compatible,
+    confirm_discovered_component,
+    discover_machine_components,
+    identify_candidates,
+    identify_from_text,
+    plans as core_plans,
+)
 from schema import connect, init_schema, now
 
 init_schema()
@@ -101,6 +107,27 @@ def parse_json(value, default):
         return default
 
 
+def string_list(value):
+    values = value.splitlines() if isinstance(value, str) else value
+    if not isinstance(values, list):
+        return []
+    result = []
+    for item in values:
+        for value in str(item or "").split(","):
+            cleaned = value.strip()
+            if cleaned and cleaned not in result:
+                result.append(cleaned[:160])
+    return result[:30]
+
+
+def company_record(row):
+    company = as_dict(row)
+    if company:
+        company["manufactured_products"] = parse_json(company.pop("manufactured_products_json", "[]"), [])
+        company["industrial_use_cases"] = parse_json(company.pop("industrial_use_cases_json", "[]"), [])
+    return company
+
+
 def row_part(row):
     item = as_dict(row)
     if item:
@@ -108,11 +135,13 @@ def row_part(row):
     return item
 
 
-def engine_rows(conn):
+def engine_rows(conn, exclude_plan_id=None):
     """Shape stored parts for Developer 1's engine without mutating core code."""
+    snapshot = now()
     return [dict(
-        id=r["id"], company=company_name(conn, r["company_id"]), part=r["model"],
+        id=r["id"], company=r["company_name"], part=r["model"],
         qty=r["quantity"], reserve=r["reserve"], hours=r["eta_hours"] or 0,
+        reserved_qty=r["reserved_qty"],
         status="verified" if r["status"] == "active" else r["status"], price=r["price"], delivery=r["delivery_cost"],
         consent=("consent" in (r["evidence"] or "").lower()
                  or "consent" in (r["source"] or "").lower()
@@ -120,7 +149,13 @@ def engine_rows(conn):
         safe_hours=r["safe_hours"], specs=parse_json(r["specs_json"], {"model": r["model"]}),
         condition=r["condition"], manufactured=r["manufacture_date"], usage=r["usage_hours"],
         evidence=r["evidence"], machine=r["model"],
-    ) for r in conn.execute("SELECT * FROM parts")]
+    ) for r in conn.execute(
+        "SELECT p.*,c.name AS company_name,COALESCE((SELECT SUM(r.quantity) FROM reservations r "
+        "WHERE r.part_id=p.id AND r.status='active' AND (r.expires_at='' OR r.expires_at>?) "
+        "AND (? IS NULL OR r.plan_id<>?)),0) AS reserved_qty "
+        "FROM parts p JOIN companies c ON c.id=p.company_id WHERE c.approval_status='approved'",
+        (snapshot, exclude_plan_id, exclude_plan_id),
+    )]
 
 
 def company_name(conn, cid):
@@ -143,10 +178,10 @@ def require_company(conn, user):
 
 def public_company(conn, cid):
     row = conn.execute(
-        "SELECT id,name,business_type,verification_status FROM companies "
+        "SELECT id,name,business_type,verification_status,manufactured_products_json,industrial_use_cases_json FROM companies "
         "WHERE id=? AND approval_status='approved'", (cid,)
     ).fetchone()
-    return as_dict(row)
+    return company_record(row)
 
 
 def safe_hidden(rows, conn):
@@ -212,6 +247,26 @@ def plan_actor_roles(conn, user, plan, case):
     return roles
 
 
+def current_plan_approvals(conn, plan_id):
+    latest = {}
+    for row in conn.execute("SELECT * FROM approvals WHERE plan_id=? ORDER BY id", (plan_id,)):
+        latest[(row["role"], row["company_id"])] = as_dict(row)
+    return list(latest.values())
+
+
+def missing_plan_approvals(conn, plan_id, source, replacement):
+    approvals = [item for item in current_plan_approvals(conn, plan_id) if item["decision"] == "approve"]
+    missing = []
+    if not any(item["role"] == "engineer" for item in approvals):
+        missing.append("engineer approval")
+    if replacement:
+        if not any(item["role"] == "donor" and item["company_id"] == source["company_id"] for item in approvals):
+            missing.append("donor-company approval")
+        if not any(item["role"] == "replacement" and item["company_id"] == replacement["company_id"] for item in approvals):
+            missing.append("replacement-company approval")
+    return missing
+
+
 def order_access(conn, user, order_id):
     order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
     if not order:
@@ -250,11 +305,13 @@ def register_company():
             return error("Company name already registered", 409)
         cur = conn.execute(
             "INSERT INTO companies(name,business_type,registration_number,gstin,udyam,representative,email,phone,address,"
-            "verification_status,contact_verified,bank_status,approval_status,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,'pending',0,'not started','pending',?)",
+            "manufactured_products_json,industrial_use_cases_json,verification_status,contact_verified,bank_status,approval_status,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',0,'not started','pending',?)",
             (name, str(d.get("business_type", "unknown")), str(d.get("registration_number", "")),
              str(d.get("gstin", "")), str(d.get("udyam", "")), str(d["representative"]), str(d["email"]),
-             str(d["phone"]), str(d.get("address", "")), now()),
+             str(d["phone"]), str(d.get("address", "")),
+             json.dumps(string_list(d.get("manufactured_products"))),
+             json.dumps(string_list(d.get("industrial_use_cases"))), now()),
         )
         cid = cur.lastrowid
         conn.execute(
@@ -303,7 +360,33 @@ def me(conn, user):
     company = company_for_user(conn, user)
     return jsonify(user=user["name"], role=user["role"],
                    company=company["name"] if company else "Platform",
-                   company_profile=as_dict(company))
+                   company_profile=company_record(company))
+
+
+@api.put("/company/profile")
+@auth
+@roles("company", "engineer")
+def update_company_profile(conn, user):
+    d = body()
+    updates = {}
+    if "business_type" in d:
+        business_type = str(d["business_type"]).strip()
+        if not business_type:
+            return error("Business type cannot be empty")
+        updates["business_type"] = business_type[:100]
+    if "manufactured_products" in d:
+        updates["manufactured_products_json"] = json.dumps(string_list(d["manufactured_products"]))
+    if "industrial_use_cases" in d:
+        updates["industrial_use_cases_json"] = json.dumps(string_list(d["industrial_use_cases"]))
+    if not updates:
+        return error("No company profile changes supplied")
+    conn.execute(
+        "UPDATE companies SET " + ",".join(f"{key}=?" for key in updates) + " WHERE id=?",
+        (*updates.values(), user["company_id"]),
+    )
+    log(conn, user, "company profile updated", "companies", user["company_id"])
+    conn.commit()
+    return jsonify(ok=True, company_profile=company_record(company_for_user(conn, user)))
 
 
 @api.post("/auth/logout")
@@ -409,7 +492,7 @@ def dashboard(conn, user):
         "SELECT COUNT(*) n FROM recommendations WHERE buyer_id=? AND verified=1", (user["id"],)).fetchone()["n"]
     savings = round(sum((o.get("amount") or 0) * 0.12 for o in purchases), 2)
     return jsonify(
-        user=user["name"], role=user["role"], company=as_dict(company),
+        user=user["name"], role=user["role"], company=company_record(company),
         inventory=inventory, orders=orders, purchases=purchases, supplies=supplies,
         payments=payments, returns=returns, shipments=shipments, cases=cases, machines=machines,
         ranking=ranking(conn), pending=[], accepted_count=accepted,
@@ -530,6 +613,13 @@ def update_inventory(conn, user, part_id):
         return error("Reserve stock cannot exceed quantity")
     if not updates:
         return error("No valid changes supplied")
+    held = conn.execute(
+        "SELECT COALESCE(SUM(quantity),0) AS quantity FROM reservations "
+        "WHERE part_id=? AND status='active' AND (expires_at='' OR expires_at>?)",
+        (part_id, now()),
+    ).fetchone()["quantity"]
+    if held and updates:
+        return error("Inventory cannot be edited while active reservations exist", 409)
     updates["updated_at"] = now()
     conn.execute(f"UPDATE parts SET {','.join(k+'=?' for k in updates)} WHERE id=?", (*updates.values(), part_id))
     conn.execute("INSERT INTO part_history(part_id,company_id,action,detail,created_at) VALUES(?,?,?,?,?)",
@@ -546,6 +636,12 @@ def deactivate_inventory(conn, user, part_id):
     part = owned_part(conn, user, part_id)
     if not part:
         return error("Part not found or not owned by your company", 404)
+    held = conn.execute(
+        "SELECT 1 FROM reservations WHERE part_id=? AND status='active' AND (expires_at='' OR expires_at>?) LIMIT 1",
+        (part_id, now()),
+    ).fetchone()
+    if held:
+        return error("Part cannot be deactivated while active reservations exist", 409)
     conn.execute("UPDATE parts SET status='inactive',updated_at=? WHERE id=?", (now(), part_id))
     conn.execute("INSERT INTO part_history(part_id,company_id,action,detail,created_at) VALUES(?,?,?,?,?)",
                  (part_id, user["company_id"], "deactivated", "Stock record deactivated, not physically deleted", now()))
@@ -578,6 +674,48 @@ def add_machine(conn, user):
     log(conn, user, "machine added", "machines", cur.lastrowid)
     conn.commit()
     return jsonify(id=cur.lastrowid, ok=True), 201
+
+
+@api.put("/machines/<int:machine_id>")
+@auth
+@roles("company", "engineer")
+def update_machine(conn, user, machine_id):
+    machine = conn.execute(
+        "SELECT * FROM machines WHERE id=? AND company_id=?", (machine_id, user["company_id"])
+    ).fetchone()
+    if not machine:
+        return error("Machine not found or not owned by your company", 404)
+    d = body()
+    allowed = {"model", "serial_number", "status", "last_used", "owner_permission"}
+    updates = {key: str(d[key]).strip() for key in allowed if key in d}
+    if "model" in updates and not updates["model"]:
+        return error("Machine model cannot be empty")
+    if "status" in updates and updates["status"] not in {"active", "unused", "retired", "under repair"}:
+        return error("Invalid machine status")
+    if not updates:
+        return error("No valid machine changes supplied")
+    conn.execute(
+        "UPDATE machines SET " + ",".join(f"{key}=?" for key in updates) + " WHERE id=?",
+        (*updates.values(), machine_id),
+    )
+    log(conn, user, "machine updated", "machines", machine_id)
+    conn.commit()
+    return jsonify(ok=True, machine=as_dict(conn.execute("SELECT * FROM machines WHERE id=?", (machine_id,)).fetchone()))
+
+
+@api.delete("/machines/<int:machine_id>")
+@auth
+@roles("company", "engineer")
+def retire_machine(conn, user, machine_id):
+    machine = conn.execute(
+        "SELECT * FROM machines WHERE id=? AND company_id=?", (machine_id, user["company_id"])
+    ).fetchone()
+    if not machine:
+        return error("Machine not found or not owned by your company", 404)
+    conn.execute("UPDATE machines SET status='retired' WHERE id=?", (machine_id,))
+    log(conn, user, "machine retired", "machines", machine_id)
+    conn.commit()
+    return jsonify(ok=True, status="retired")
 
 
 def allowed_file(filename):
@@ -734,7 +872,8 @@ def public_passport_fields(row):
     item = row_part(row)
     public = {key: item.get(key) for key in PASSPORT_FIELDS}
     public["unknown_fields"] = [key for key in PASSPORT_FIELDS[3:] if public.get(key) in ("", "unknown", None, {})]
-    public["available"] = row["quantity"] > row["reserve"]
+    reserved = row["reserved_quantity"] if "reserved_quantity" in row.keys() else 0
+    public["available"] = row["quantity"] - row["reserve"] - reserved > 0
     return public
 
 
@@ -755,12 +894,17 @@ def catalogue():
 
 
 def public_catalogue(conn):
-    params = []
+    snapshot = now()
+    reserved = (
+        "(SELECT COALESCE(SUM(r.quantity),0) FROM reservations r WHERE r.part_id=p.id "
+        "AND r.status='active' AND (r.expires_at='' OR r.expires_at>?))"
+    )
+    params = [snapshot, snapshot]
     sql = (
-        "SELECT p.*,c.id AS company_id,c.name AS company_name FROM parts p "
+        f"SELECT p.*,c.id AS company_id,c.name AS company_name,{reserved} AS reserved_quantity FROM parts p "
         "JOIN companies c ON c.id=p.company_id "
         "WHERE p.status IN ('active','verified') AND c.approval_status='approved' "
-        "AND p.quantity > p.reserve"
+        f"AND p.quantity > p.reserve + {reserved}"
     )
     for key, column in [("model", "p.model"), ("condition", "p.condition"), ("company", "c.name")]:
         value = request.args.get(key)
@@ -771,8 +915,6 @@ def public_catalogue(conn):
     if part_query:
         sql += " AND (LOWER(p.model) LIKE ? OR LOWER(p.name) LIKE ?)"
         params.extend([f"%{part_query.lower()}%", f"%{part_query.lower()}%"])
-    if request.args.get("available") == "1":
-        sql += " AND p.quantity > p.reserve"
     try:
         if request.args.get("min_price"):
             sql += " AND p.price >= ?"
@@ -795,13 +937,17 @@ def public_catalogue(conn):
 def public_companies():
     conn = db()
     try:
+        snapshot = now()
         rows = conn.execute(
-            "SELECT c.id,c.name,c.business_type,c.verification_status,COUNT(p.id) AS listing_count "
+            "SELECT c.id,c.name,c.business_type,c.verification_status,c.manufactured_products_json,"
+            "c.industrial_use_cases_json,COUNT(p.id) AS listing_count "
             "FROM companies c JOIN parts p ON p.company_id=c.id "
             "WHERE c.approval_status='approved' AND p.status IN ('active','verified') "
-            "AND p.quantity > p.reserve GROUP BY c.id ORDER BY c.name"
+            "AND p.quantity > p.reserve + COALESCE((SELECT SUM(r.quantity) FROM reservations r "
+            "WHERE r.part_id=p.id AND r.status='active' AND (r.expires_at='' OR r.expires_at>?)),0) "
+            "GROUP BY c.id ORDER BY c.name", (snapshot,)
         ).fetchall()
-        return jsonify(companies=[as_dict(row) for row in rows])
+        return jsonify(companies=[company_record(row) | {"listing_count": row["listing_count"]} for row in rows])
     finally:
         conn.close()
 
@@ -813,9 +959,14 @@ def public_company_profile(company_id):
         company = public_company(conn, company_id)
         if not company:
             return error("Company profile not found", 404)
+        snapshot = now()
         rows = conn.execute(
-            "SELECT * FROM parts WHERE company_id=? AND status IN ('active','verified') "
-            "AND quantity > reserve ORDER BY id DESC LIMIT 100", (company_id,)
+            "SELECT p.*,(SELECT COALESCE(SUM(r.quantity),0) FROM reservations r WHERE r.part_id=p.id "
+            "AND r.status='active' AND (r.expires_at='' OR r.expires_at>?)) AS reserved_quantity "
+            "FROM parts p WHERE company_id=? AND status IN ('active','verified') "
+            "AND quantity > reserve + (SELECT COALESCE(SUM(r.quantity),0) FROM reservations r "
+            "WHERE r.part_id=p.id AND r.status='active' AND (r.expires_at='' OR r.expires_at>?)) "
+            "ORDER BY id DESC LIMIT 100", (snapshot, company_id, snapshot)
         ).fetchall()
         return jsonify(company=company, parts=[public_passport_fields(row) for row in rows])
     finally:
@@ -826,10 +977,15 @@ def public_company_profile(company_id):
 def part_passport(part_id):
     conn = db()
     try:
+        snapshot = now()
         row = conn.execute(
-            "SELECT p.* FROM parts p JOIN companies c ON c.id=p.company_id "
+            "SELECT p.*,(SELECT COALESCE(SUM(r.quantity),0) FROM reservations r WHERE r.part_id=p.id "
+            "AND r.status='active' AND (r.expires_at='' OR r.expires_at>?)) AS reserved_quantity "
+            "FROM parts p JOIN companies c ON c.id=p.company_id "
             "WHERE p.id=? AND p.status IN ('active','verified') "
-            "AND p.quantity > p.reserve AND c.approval_status='approved'", (part_id,)
+            "AND p.quantity > p.reserve + (SELECT COALESCE(SUM(r.quantity),0) FROM reservations r "
+            "WHERE r.part_id=p.id AND r.status='active' AND (r.expires_at='' OR r.expires_at>?)) "
+            "AND c.approval_status='approved'", (snapshot, part_id, snapshot)
         ).fetchone()
         if not row:
             return error("Published product not found", 404)
@@ -845,38 +1001,49 @@ def part_passport(part_id):
 @api.post("/identify")
 @auth
 def identify(conn, user):
-    """Text/OCR identification. Candidate extraction is delegated to core plans()."""
+    """Identify published catalog models; image OCR is used only when Tesseract exists."""
     text = str(body().get("text", "")).strip()
-    if not text and request.files.get("file"):
+    image = request.files.get("file")
+    if not text and image:
+        extension = image.filename.rsplit(".", 1)[-1].lower() if image.filename and "." in image.filename else ""
+        if extension not in {"png", "jpg", "jpeg", "webp"}:
+            return error("Identification upload must be a PNG, JPG or WEBP image")
         path, problem = save_upload(request.files["file"])
         if problem:
             return error(problem)
-        rows, problem = extract_import_rows(path, "ocr")
-        if problem:
-            return error(problem)
-        text = " ".join(" ".join(f"{k}:{v}" for k, v in r.items()) for r in rows)
+        try:
+            try:
+                import pytesseract
+                from PIL import Image
+            except ImportError:
+                return error("OCR dependencies are unavailable; enter a model number or description manually.", 503)
+            try:
+                with Image.open(path) as picture:
+                    text = pytesseract.image_to_string(picture).strip()
+            except pytesseract.TesseractNotFoundError:
+                return error("Tesseract OCR is not installed; enter a model number or description manually.", 503)
+            except (OSError, pytesseract.TesseractError) as exc:
+                return error(f"Image OCR failed: {exc}", 422)
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
     if not text:
-        return error("Provide identification text or an OCR image")
-    candidates = []
-    models = [r["model"] for r in conn.execute("SELECT DISTINCT model FROM parts WHERE status IN ('active','verified','potential')")]
-    lowered = text.lower()
-    for model in models:
-        if model.lower() in lowered:
-            candidates.append(model)
-    # Conservative fuzzy candidates: only stored model names can ever be returned.
-    tokens = {t for t in re.findall(r"[A-Za-z0-9_-]{4,}", text.upper())}
-    for token in tokens:
-        close = difflib.get_close_matches(token, [m.upper() for m in models], n=1, cutoff=0.8)
-        if close:
-            model = next(m for m in models if m.upper() == close[0])
-            if model not in candidates:
-                candidates.append(model)
-    result = []
-    for model in candidates:
-        options = core_plans(engine_rows(conn), model, user["name"], 0)
-        result.append(dict(model=model, confidence="text match", candidates=len(options["plans"]) + len(options["hidden"]),
-                           requires_human_confirmation=True))
-    return jsonify(candidates=result, extracted_text=text[:2000], note="Extracted candidates require human confirmation. No specs are invented.", demo=DEMO_LABEL)
+        return jsonify(candidates=[], extracted_text="", manual_identification_required=True,
+                       note="No text was extracted. Enter a model number or description manually.", demo=DEMO_LABEL)
+    rows = [
+        row for row in engine_rows(conn)
+        if row["status"] == "verified" and row["qty"] - row["reserve"] - row["reserved_qty"] > 0
+    ]
+    identified = identify_from_text(text, rows)
+    candidates = [
+        dict(model=item.get("model"), confidence=item.get("confidence"),
+             requires_human_confirmation=True, evidence=item.get("evidence", []))
+        for item in identified["candidates"]
+    ]
+    return jsonify(candidates=candidates, extracted_text=text[:2000],
+                   manual_identification_required=identified["manual_identification_required"],
+                   note=identified.get("message", "Candidates require human confirmation; no specifications are inferred."),
+                   demo=DEMO_LABEL)
 
 
 # --- Emergency recovery and rescue chain --------------------------------
@@ -933,8 +1100,9 @@ def search_case(conn, user, case_id):
     raw_excluded = body().get("excluded", [])
     excluded = [int(x) for x in raw_excluded if str(x).isdigit()] if isinstance(raw_excluded, list) else []
     buyer_name = conn.execute("SELECT name FROM users WHERE id=?", (case["buyer_id"],)).fetchone()["name"]
-    result = core_plans(engine_rows(conn), case["part_model"], buyer_name, case["downtime_rate"], excluded)
     required = parse_json(case["required_specs_json"], {"model": case["part_model"]})
+    result = core_plans(engine_rows(conn), case["part_model"], buyer_name, case["downtime_rate"],
+                        excluded, required_specs=required)
     admissible, blocked = [], []
     for plan in result.get("plans", []):
         problems = []
@@ -959,7 +1127,9 @@ def search_case(conn, user, case_id):
     note = ("No safe confirmed plan: no verified source satisfies the stored mandatory specs and donor constraints."
             if not saved else
             "Potential sources are not available until confirmation, inspection, compatibility and owner approval.")
-    return jsonify(plans=saved, hidden=safe_hidden(result.get("hidden", []), conn), blocked=blocked,
+    hidden = safe_hidden(result.get("hidden", []), conn)
+    hidden.extend(machine_component_leads(conn, case["part_model"], buyer_name))
+    return jsonify(plans=saved, hidden=hidden, blocked=blocked,
                    note=note, pending="Core optimization/donor-protection endpoints are owned by Developer 1" if not saved else None)
 
 
@@ -1002,7 +1172,7 @@ def visually_safe_chain(conn, plan):
     """Build visualization from persisted plan IDs only; never invent a chain."""
     source = conn.execute("SELECT * FROM parts WHERE id=?", (plan["source_part_id"],)).fetchone()
     replacement = conn.execute("SELECT * FROM parts WHERE id=?", (plan["replacement_part_id"],)).fetchone() if plan["replacement_part_id"] else None
-    approvals = [as_dict(r) for r in conn.execute("SELECT * FROM approvals WHERE plan_id=?", (plan["id"],))]
+    approvals = current_plan_approvals(conn, plan["id"])
     reservations = [as_dict(r) for r in conn.execute("SELECT * FROM reservations WHERE plan_id=?", (plan["id"],))]
     approved_roles = sorted({a["role"] for a in approvals if a["decision"] == "approve"})
     reserved = bool(reservations and reservations[-1]["status"] == "active")
@@ -1037,6 +1207,40 @@ def chain_view(conn, user, case_id):
     return jsonify(chains=[visually_safe_chain(conn, p) for p in plans])
 
 
+def machine_component_leads(conn, part_model, buyer_name):
+    machines = []
+    for row in conn.execute(
+        "SELECT m.*,c.name AS company FROM machines m JOIN companies c ON c.id=m.company_id "
+        "WHERE c.approval_status='approved'"
+    ):
+        permission = str(row["owner_permission"] or "").strip().casefold() in {
+            "approved", "granted", "consent", "yes", "true", "owner consent granted",
+        }
+        machines.append(dict(
+            id=row["id"], company=row["company"], model=row["model"],
+            status=str(row["status"]).replace(" ", "_"), permission=permission,
+        ))
+    boms = [
+        dict(machine_model=row["machine_model"], part_model=row["part_model"],
+             specs=parse_json(row["specs_json"], {}), manual_reference=row["manual_reference"],
+             verified=bool(row["verified"]))
+        for row in conn.execute("SELECT * FROM bom_components")
+    ]
+    results = []
+    for candidate in discover_machine_components(part_model, buyer_name, machines, boms):
+        source = conn.execute("SELECT id FROM companies WHERE name=?", (candidate["company"],)).fetchone()
+        if not source:
+            continue
+        results.append(dict(
+            id=f"machine-{candidate['machine_id']}-{candidate['part']}",
+            machine=candidate["machine_model"], machine_id=candidate["machine_id"],
+            condition="potential component", part_model=candidate["part"],
+            source_company=public_company(conn, source["id"]),
+            note="Verified BOM match only; physical confirmation, inspection, compatibility and owner approval required.",
+        ))
+    return results
+
+
 @api.route("/discovery", methods=["GET", "POST"])
 @auth
 def discovery_requests(conn, user):
@@ -1049,13 +1253,40 @@ def discovery_requests(conn, user):
             return error("source_company_id must be a number")
         if not model or not source_id:
             return error("part_model and source_company_id are required")
-        source = conn.execute("SELECT id FROM companies WHERE id=?", (source_id,)).fetchone()
+        source = conn.execute(
+            "SELECT id FROM companies WHERE id=? AND approval_status='approved'", (source_id,)
+        ).fetchone()
         if not source:
-            return error("Source company not found", 404)
+            return error("Approved source company not found", 404)
+        if user["company_id"] == source_id:
+            return error("Discovery requests must target another company", 400)
+        case_id = d.get("case_id")
+        if case_id:
+            try:
+                case_id = int(case_id)
+            except (TypeError, ValueError):
+                return error("case_id must be a number")
+            case, problem = case_access(conn, user, case_id)
+            if problem:
+                return problem
+            if case["part_model"].casefold() != model.casefold():
+                return error("Discovery part must match the recovery case")
+        part_id = d.get("part_id")
+        if part_id:
+            try:
+                part_id = int(part_id)
+            except (TypeError, ValueError):
+                return error("part_id must be a number")
+            part = conn.execute(
+                "SELECT id FROM parts WHERE id=? AND company_id=? AND model=? AND status='potential'",
+                (part_id, source_id, model),
+            ).fetchone()
+            if not part:
+                return error("Potential part not found for the selected source", 404)
         cur = conn.execute(
-            "INSERT INTO discovery_requests(requester_id,source_company_id,machine_id,part_model,response,evidence,status,created_at) "
-            "VALUES(?,?,?,?,'awaiting confirmation','','pending',?)",
-            (user["id"], source_id, d.get("machine_id") or None, model, now()),
+            "INSERT INTO discovery_requests(requester_id,case_id,source_company_id,machine_id,part_id,part_model,response,evidence,status,created_at) "
+            "VALUES(?,?,?,?,?,?,'awaiting confirmation','','pending',?)",
+            (user["id"], case_id, source_id, d.get("machine_id") or None, part_id, model, now()),
         )
         log(conn, user, "discovery request sent", "discovery_requests", cur.lastrowid, model)
         conn.commit()
@@ -1066,8 +1297,9 @@ def discovery_requests(conn, user):
     else:
         rows = conn.execute(
             "SELECT d.*,c.name AS source_company_name FROM discovery_requests d JOIN companies c ON c.id=d.source_company_id "
-            "WHERE d.requester_id=? OR d.source_company_id=? ORDER BY d.id DESC",
-            (user["id"], user["company_id"]))
+            "WHERE d.requester_id=? OR d.source_company_id=? OR (?='engineer' AND d.status='awaiting engineer approval') "
+            "ORDER BY d.id DESC",
+            (user["id"], user["company_id"], user["role"]))
     return jsonify(requests=[as_dict(r) for r in rows])
 
 
@@ -1083,14 +1315,102 @@ def respond_discovery(conn, user, request_id):
         return error("Discovery request not found", 404)
     if row["source_company_id"] != user["company_id"]:
         return error("Only the source company may respond", 403)
+    if row["status"] in {"verified", "rejected"}:
+        return error("Discovery request is already closed", 409)
     evidence = str(d.get("evidence", "")).strip()
     if response in {"available", "needs check"} and not evidence:
         return error("Evidence is required for an availability or inspection response")
-    conn.execute("UPDATE discovery_requests SET response=?,evidence=?,status=?,created_at=created_at WHERE id=?",
-                 (response, evidence, "responded", request_id))
+    status = "awaiting verification" if response == "available" else "responded"
+    conn.execute("UPDATE discovery_requests SET response=?,evidence=?,status=? WHERE id=?",
+                 (response, evidence, status, request_id))
     log(conn, user, "discovery responded", "discovery_requests", request_id, response)
     conn.commit()
     return jsonify(ok=True)
+
+
+@api.post("/discovery/<int:request_id>/verify")
+@auth
+def verify_discovery(conn, user, request_id):
+    row = conn.execute("SELECT * FROM discovery_requests WHERE id=?", (request_id,)).fetchone()
+    if not row:
+        return error("Discovery request not found", 404)
+    if row["source_company_id"] != user["company_id"] or user["role"] not in {"company", "engineer"}:
+        return error("Only the source company may verify this discovery", 403)
+    if row["response"] != "available":
+        return error("The source must first report the component available")
+    d = body()
+    try:
+        part_id = int(d.get("part_id") or row["part_id"] or 0)
+    except (TypeError, ValueError):
+        return error("part_id must be a number")
+    part = conn.execute(
+        "SELECT * FROM parts WHERE id=? AND company_id=? AND model=? AND status IN ('potential','active')",
+        (part_id, user["company_id"], row["part_model"]),
+    ).fetchone()
+    if not part:
+        return error("Matching potential inventory must be recorded before verification", 404)
+    if part["quantity"] <= part["reserve"]:
+        return error("There is no releasable stock above the company reserve", 409)
+    case = conn.execute("SELECT * FROM recovery_cases WHERE id=?", (row["case_id"],)).fetchone() if row["case_id"] else None
+    required = parse_json(case["required_specs_json"], {"model": row["part_model"]}) if case else {"model": row["part_model"]}
+    compatibility = compatible(required, parse_json(part["specs_json"], {}))
+    result = confirm_discovered_component(
+        dict(part_id=part_id, status=part["status"]),
+        d.get("physical_evidence"),
+        d.get("inspection_passed") is True,
+        compatibility,
+        d.get("owner_approved") is True,
+    )
+    if result["missing_requirements"]:
+        return error("Verification incomplete: " + ", ".join(result["missing_requirements"]))
+    conn.execute(
+        "UPDATE discovery_requests SET part_id=?,physical_evidence=?,inspection_passed=1,"
+        "compatibility_passed=1,owner_approved=1,status='awaiting engineer approval' WHERE id=?",
+        (part_id, result["evidence"], request_id),
+    )
+    log(conn, user, "discovery owner verification recorded", "discovery_requests", request_id)
+    conn.commit()
+    return jsonify(ok=True, status="awaiting engineer approval")
+
+
+@api.post("/discovery/<int:request_id>/approve")
+@auth
+def approve_discovery(conn, user, request_id):
+    if user["role"] != "engineer":
+        return error("Engineer approval is required", 403)
+    row = conn.execute("SELECT * FROM discovery_requests WHERE id=?", (request_id,)).fetchone()
+    if not row:
+        return error("Discovery request not found", 404)
+    if row["status"] != "awaiting engineer approval":
+        return error("Owner verification must be complete before engineer review", 409)
+    decision = str(body().get("decision", "approve"))
+    if decision not in {"approve", "reject"}:
+        return error("Decision must be approve or reject")
+    if decision == "reject":
+        conn.execute(
+            "UPDATE discovery_requests SET engineer_approved=0,engineer_actor_id=?,status='rejected' WHERE id=?",
+            (user["id"], request_id),
+        )
+        log(conn, user, "discovery engineer rejected", "discovery_requests", request_id)
+        conn.commit()
+        return jsonify(ok=True, status="rejected")
+    case = conn.execute("SELECT * FROM recovery_cases WHERE id=?", (row["case_id"],)).fetchone() if row["case_id"] else None
+    required = parse_json(case["required_specs_json"], {"model": row["part_model"]}) if case else {"model": row["part_model"]}
+    part = conn.execute("SELECT * FROM parts WHERE id=? AND company_id=?",
+                        (row["part_id"], row["source_company_id"])).fetchone()
+    if not part or not row["physical_evidence"] or not row["inspection_passed"] or not row["owner_approved"]:
+        return error("Physical inspection and owner approval must be recorded before publishing", 409)
+    if not compatible(required, parse_json(part["specs_json"], {}))["eligible"]:
+        return error("Component specifications do not meet the recovery case requirements", 409)
+    conn.execute("UPDATE parts SET status='active',evidence=?,updated_at=? WHERE id=?",
+                 (row["physical_evidence"] + "; owner consent recorded; engineer verified", now(), part["id"]))
+    conn.execute(
+        "UPDATE discovery_requests SET engineer_approved=1,engineer_actor_id=?,status='verified' WHERE id=?",
+        (user["id"], request_id),
+    )
+    log(conn, user, "discovery engineer approved", "discovery_requests", request_id)
+    conn.commit()
+    return jsonify(ok=True, status="verified", part_id=part["id"])
 
 
 def part_has_consent(row):
@@ -1118,24 +1438,43 @@ def reserve_plan(conn, user, plan_id):
     case, problem = case_access(conn, user, plan["case_id"])
     if problem:
         return problem
+    if case["quantity"] != 1:
+        return error("Recovery plans currently reserve one part per case; create separate cases for additional units.", 400)
     if plan["status"] in {"ordered", "cancelled"}:
         return error("Plan is no longer reservable", 409)
-    approvals = [as_dict(a) for a in conn.execute(
-        "SELECT role,company_id,decision FROM approvals WHERE plan_id=? AND decision='approve'", (plan_id,))]
-    missing = []
-    if not any(a["role"] == "engineer" for a in approvals):
-        missing.append("engineer approval")
     source = conn.execute("SELECT * FROM parts WHERE id=?", (plan["source_part_id"],)).fetchone()
     replacement = conn.execute("SELECT * FROM parts WHERE id=?", (plan["replacement_part_id"],)).fetchone() if plan["replacement_part_id"] else None
-    if replacement:
-        if not any(a["role"] == "donor" and a["company_id"] == source["company_id"] for a in approvals):
-            missing.append("donor-company approval")
-        if not any(a["role"] == "replacement" and a["company_id"] == replacement["company_id"] for a in approvals):
-            missing.append("replacement-company approval")
+    missing = missing_plan_approvals(conn, plan_id, source, replacement)
     if missing:
         return error("Required before reservation: " + ", ".join(missing), 400)
     try:
         conn.execute("BEGIN IMMEDIATE")
+        ts = now()
+        conn.execute(
+            "UPDATE reservations SET status='expired' WHERE plan_id=? AND status='active' "
+            "AND expires_at<>'' AND expires_at<=?", (plan_id, ts),
+        )
+        source = conn.execute("SELECT * FROM parts WHERE id=?", (plan["source_part_id"],)).fetchone()
+        replacement = conn.execute("SELECT * FROM parts WHERE id=?", (plan["replacement_part_id"],)).fetchone() if plan["replacement_part_id"] else None
+        if not source or (plan["replacement_part_id"] and not replacement):
+            conn.rollback()
+            return error("Plan stock record no longer exists", 409)
+        missing = missing_plan_approvals(conn, plan_id, source, replacement)
+        if missing:
+            conn.rollback()
+            return error("Required before reservation: " + ", ".join(missing), 400)
+        required = parse_json(case["required_specs_json"], {"model": case["part_model"]})
+        for part in [source] + ([replacement] if replacement else []):
+            if not compatible(required, parse_json(part["specs_json"], {}))["eligible"]:
+                conn.rollback()
+                return error("Current stock no longer meets the required specifications", 409)
+        buyer = conn.execute("SELECT name FROM users WHERE id=?", (case["buyer_id"],)).fetchone()
+        refreshed = core_plans(engine_rows(conn, plan_id), case["part_model"], buyer["name"], case["downtime_rate"],
+                               required_specs=required)["plans"]
+        if not any(item["source"] == plan["source_part_id"]
+                   and item["replacement"] == plan["replacement_part_id"] for item in refreshed):
+            conn.rollback()
+            return error("Plan is no longer feasible under current donor and stock constraints", 409)
         pairs = [(source, bool(replacement) and part_has_consent(source))]
         if replacement:
             pairs.append((replacement, False))
@@ -1147,11 +1486,12 @@ def reserve_plan(conn, user, plan_id):
                 conn.rollback()
                 return error("Stock no longer available or reserve would be violated", 409)
             exists = conn.execute(
-                "SELECT 1 FROM reservations WHERE plan_id=? AND part_id=? AND status='active'", (plan_id, part["id"])).fetchone()
+                "SELECT 1 FROM reservations WHERE plan_id=? AND part_id=? AND status='active' "
+                "AND (expires_at='' OR expires_at>?)", (plan_id, part["id"], ts)).fetchone()
             if not exists:
                 conn.execute(
                     "INSERT INTO reservations(plan_id,part_id,quantity,expires_at,status,created_at) VALUES(?,?,?,?,'active',?)",
-                    (plan_id, part["id"], 1, (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds"), now()))
+                    (plan_id, part["id"], 1, (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds"), ts))
         conn.execute("UPDATE recovery_plans SET status='reserved' WHERE id=?", (plan_id,))
         log(conn, user, "plan reserved", "recovery_plans", plan_id, "reserve protected")
         conn.commit()
@@ -1170,21 +1510,168 @@ def cancel_plan(conn, user, plan_id):
     _, problem = case_access(conn, user, plan["case_id"])
     if problem:
         return problem
-    linked_orders = list(conn.execute("SELECT id,linked_order_id,status FROM orders WHERE plan_id=?", (plan_id,)))
-    in_flight = [o for o in linked_orders if o["status"] not in {"cancelled", "rejected", "reserved", "demo paid"}]
-    if in_flight:
-        return error("Cannot cancel: delivery is already in progress for an order on this plan", 409)
-    for order in linked_orders:
-        if order["status"] in {"reserved", "demo paid"}:
-            ids = [order["id"]] + ([order["linked_order_id"]] if order["linked_order_id"] else [])
-            conn.execute(f"UPDATE orders SET status='cancelled' WHERE id IN ({','.join('?' for _ in ids)})", ids)
-            conn.execute(f"UPDATE payments SET status='cancelled' WHERE order_id IN ({','.join('?' for _ in ids)}) "
-                         "AND status IN ('initiated','confirmed')", ids)
-    conn.execute("UPDATE reservations SET status='released' WHERE plan_id=? AND status='active'", (plan_id,))
-    conn.execute("UPDATE recovery_plans SET status='cancelled' WHERE id=?", (plan_id,))
-    log(conn, user, "plan cancelled", "recovery_plans", plan_id)
-    conn.commit()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT status FROM recovery_plans WHERE id=?", (plan_id,)).fetchone()
+        if not current or current["status"] == "cancelled":
+            conn.commit()
+            return jsonify(ok=True, idempotent=True)
+        linked_orders = list(conn.execute("SELECT * FROM orders WHERE plan_id=?", (plan_id,)))
+        order_ids = {row["id"] for row in linked_orders}
+        order_ids.update(row["linked_order_id"] for row in linked_orders if row["linked_order_id"])
+        all_orders = [conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone() for order_id in order_ids]
+        all_orders = [row for row in all_orders if row]
+        if any(row["status"] not in {"cancelled", "rejected", "reserved", "demo paid"} for row in all_orders):
+            conn.rollback()
+            return error("Cannot cancel: delivery is already in progress; preserve physical commitments and replan.", 409)
+        for order in all_orders:
+            if order["status"] in {"reserved", "demo paid"} and order["source_part_id"]:
+                conn.execute(
+                    "UPDATE parts SET quantity=quantity+?,updated_at=? WHERE id=?",
+                    (order["quantity"] or 1, now(), order["source_part_id"]),
+                )
+            conn.execute(
+                "UPDATE orders SET status='cancelled' WHERE id=? AND status IN ('reserved','demo paid')",
+                (order["id"],),
+            )
+            conn.execute(
+                "UPDATE payments SET status='cancelled' WHERE order_id=? AND status IN ('initiated','confirmed')",
+                (order["id"],),
+            )
+        conn.execute("UPDATE reservations SET status='released' WHERE plan_id=? AND status='active'", (plan_id,))
+        conn.execute("UPDATE recovery_plans SET status='cancelled' WHERE id=?", (plan_id,))
+        log(conn, user, "plan cancelled", "recovery_plans", plan_id)
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        return error("Plan cancellation failed; no stock was released", 409)
     return jsonify(ok=True, idempotent=True)
+
+
+@api.post("/purchase-requests")
+@auth
+@roles("company", "engineer")
+def create_purchase_request(conn, user):
+    d = body()
+    try:
+        part_id = int(d.get("part_id", 0) or 0)
+        quantity = int(d.get("quantity", 1))
+    except (TypeError, ValueError):
+        return error("part_id and quantity must be integers")
+    if part_id <= 0 or quantity <= 0:
+        return error("A published part and positive quantity are required")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        part = conn.execute(
+            "SELECT p.*,c.approval_status FROM parts p JOIN companies c ON c.id=p.company_id "
+            "WHERE p.id=? AND p.status IN ('active','verified')", (part_id,),
+        ).fetchone()
+        if not part or part["approval_status"] != "approved":
+            conn.rollback()
+            return error("Published supplier listing not found", 404)
+        if part["company_id"] == user["company_id"]:
+            conn.rollback()
+            return error("You cannot request a purchase from your own company", 400)
+        reserved = conn.execute(
+            "SELECT COALESCE(SUM(quantity),0) AS quantity FROM reservations "
+            "WHERE part_id=? AND status='active' AND (expires_at='' OR expires_at>?)",
+            (part_id, now()),
+        ).fetchone()["quantity"]
+        if part["quantity"] - part["reserve"] - reserved < quantity:
+            conn.rollback()
+            return error("Requested quantity is not currently available above the supplier reserve", 409)
+        seller = conn.execute(
+            "SELECT id FROM users WHERE company_id=? AND role='company' AND approved=1 AND active=1 ORDER BY id LIMIT 1",
+            (part["company_id"],),
+        ).fetchone()
+        if not seller:
+            conn.rollback()
+            return error("Supplier account is not available", 409)
+        amount = float(part["price"] or 0) * quantity
+        case = conn.execute(
+            "INSERT INTO recovery_cases(buyer_id,part_model,required_specs_json,machine_model,quantity,location,urgency,"
+            "downtime_rate,status,created_at) VALUES(?,?,?,?,?,?,'normal',0,'marketplace request',?)",
+            (user["id"], part["model"], part["specs_json"], str(d.get("machine_model", "")).strip()[:160],
+             quantity, str(d.get("delivery_address", "")).strip()[:500], now()),
+        )
+        cur = conn.execute(
+            "INSERT INTO orders(case_id,buyer_id,seller_id,seller_company_id,source_part_id,status,amount,part_model,"
+            "quantity,machine_model,delivery_address,engineering_approved,created_at) "
+            "VALUES(?,?,?,?,?, 'purchase requested',?,?,?,?,?,0,?)",
+            (case.lastrowid, user["id"], seller["id"], part["company_id"], part_id, amount, part["model"], quantity,
+             str(d.get("machine_model", "")).strip()[:160], str(d.get("delivery_address", "")).strip()[:500], now()),
+        )
+        log(conn, user, "marketplace purchase requested", "orders", cur.lastrowid, part["model"])
+        conn.commit()
+        return jsonify(id=cur.lastrowid, status="purchase requested", reserved=False,
+                       note="The supplier must approve availability before stock is reserved."), 201
+    except sqlite3.Error:
+        conn.rollback()
+        return error("Purchase request could not be saved", 409)
+
+
+@api.post("/orders/<int:order_id>/purchase-response")
+@auth
+def respond_purchase_request(conn, user, order_id):
+    order, problem = order_access(conn, user, order_id)
+    if problem:
+        return problem
+    if user["id"] != order["seller_id"]:
+        return error("Only the assigned supplier may respond to this purchase request", 403)
+    if order["status"] != "purchase requested":
+        return error("Purchase request is no longer awaiting a supplier response", 409)
+    decision = str(body().get("decision", ""))
+    if decision not in {"approve", "reject"}:
+        return error("Decision must be approve or reject")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+        if not order or order["seller_id"] != user["id"] or order["status"] != "purchase requested":
+            conn.rollback()
+            return error("Purchase request is no longer awaiting a supplier response", 409)
+        if decision == "reject":
+            conn.execute("UPDATE orders SET status='rejected' WHERE id=?", (order_id,))
+            log(conn, user, "marketplace purchase rejected", "orders", order_id)
+            conn.commit()
+            return jsonify(ok=True, status="rejected")
+        part = conn.execute(
+            "SELECT p.*,c.approval_status FROM parts p JOIN companies c ON c.id=p.company_id "
+            "WHERE p.id=? AND p.company_id=?", (order["source_part_id"], order["seller_company_id"]),
+        ).fetchone()
+        if not part or part["status"] not in {"active", "verified"} or part["approval_status"] != "approved":
+            conn.rollback()
+            return error("Supplier listing is no longer active", 409)
+        reserved = conn.execute(
+            "SELECT COALESCE(SUM(quantity),0) AS quantity FROM reservations "
+            "WHERE part_id=? AND status='active' AND (expires_at='' OR expires_at>?)",
+            (part["id"], now()),
+        ).fetchone()["quantity"]
+        if part["quantity"] - part["reserve"] - reserved < order["quantity"]:
+            conn.rollback()
+            return error("Insufficient unreserved surplus to approve this request", 409)
+        changed = conn.execute(
+            "UPDATE parts SET quantity=quantity-?,updated_at=? "
+            "WHERE id=? AND quantity-reserve>=?",
+            (order["quantity"], now(), part["id"], order["quantity"] + reserved),
+        )
+        if changed.rowcount != 1:
+            conn.rollback()
+            return error("Stock changed before approval; refresh and review the request", 409)
+        changed_order = conn.execute("UPDATE orders SET status='reserved' WHERE id=? AND status='purchase requested'", (order_id,))
+        if changed_order.rowcount != 1:
+            conn.rollback()
+            return error("Purchase request changed before approval", 409)
+        conn.execute(
+            "INSERT INTO payments(order_id,amount,status,demo_reference,kind,created_at) "
+            "VALUES(?,?,'initiated',?,'charge',?)",
+            (order_id, order["amount"], "DEMO-" + secrets.token_hex(4).upper(), now()),
+        )
+        log(conn, user, "marketplace purchase approved", "orders", order_id)
+        conn.commit()
+        return jsonify(ok=True, status="reserved", reserved_quantity=order["quantity"])
+    except sqlite3.Error:
+        conn.rollback()
+        return error("Purchase response could not be saved", 409)
 
 
 # --- Demo payment, seller delivery, chat, returns -----------------------
@@ -1202,21 +1689,17 @@ def create_order(conn, user):
     case = conn.execute("SELECT * FROM recovery_cases WHERE id=?", (plan["case_id"],)).fetchone()
     if user["role"] != "admin" and case["buyer_id"] != user["id"]:
         return error("Forbidden", 403)
+    if case["quantity"] != 1:
+        return error("Recovery plans currently order one part per case; create separate cases for additional units.", 400)
     if plan["status"] != "reserved":
         return error("Plan must be approved and reserved before ordering", 409)
-    approvals = [as_dict(a) for a in conn.execute(
-        "SELECT role,company_id,decision FROM approvals WHERE plan_id=? AND decision='approve'", (plan_id,))]
-    if not any(a["role"] == "engineer" for a in approvals):
-        return error("Recorded engineer approval is required before ordering", 400)
     source = conn.execute("SELECT * FROM parts WHERE id=?", (plan["source_part_id"],)).fetchone()
     replacement = conn.execute("SELECT * FROM parts WHERE id=?", (plan["replacement_part_id"],)).fetchone() if plan["replacement_part_id"] else None
     if not source:
         return error("Source part not found", 404)
-    if replacement:
-        if not any(a["role"] == "donor" and a["company_id"] == source["company_id"] for a in approvals):
-            return error("Donor-company approval is required for a rescue chain", 400)
-        if not any(a["role"] == "replacement" and a["company_id"] == replacement["company_id"] for a in approvals):
-            return error("Replacement-company approval is required for a rescue chain", 400)
+    missing = missing_plan_approvals(conn, plan_id, source, replacement)
+    if missing:
+        return error("Recorded " + ", ".join(missing) + " is required before ordering", 400)
     seller = conn.execute(
         "SELECT id FROM users WHERE company_id=? AND role='company' AND approved=1 AND active=1 LIMIT 1",
         (source["company_id"],)).fetchone()
@@ -1234,7 +1717,41 @@ def create_order(conn, user):
             return error("Chain buyer or replacement seller account not found", 409)
     try:
         conn.execute("BEGIN IMMEDIATE")
+        ts = now()
+        source = conn.execute("SELECT * FROM parts WHERE id=?", (plan["source_part_id"],)).fetchone()
+        replacement = conn.execute("SELECT * FROM parts WHERE id=?", (plan["replacement_part_id"],)).fetchone() if plan["replacement_part_id"] else None
+        missing = missing_plan_approvals(conn, plan_id, source, replacement) if source else ["source stock"]
+        if missing:
+            conn.rollback()
+            return error("Recorded " + ", ".join(missing) + " is required before ordering", 400)
+        required = parse_json(case["required_specs_json"], {"model": case["part_model"]})
+        reserved = {
+            row["part_id"]: row["quantity"]
+            for row in conn.execute(
+                "SELECT part_id,SUM(quantity) AS quantity FROM reservations "
+                "WHERE plan_id=? AND status='active' AND (expires_at='' OR expires_at>?) GROUP BY part_id",
+                (plan_id, ts),
+            )
+        }
+        if not source or reserved.get(source["id"], 0) < case["quantity"]:
+            conn.rollback()
+            return error("Source reservation expired or is missing; search and reserve again", 409)
+        if replacement and reserved.get(replacement["id"], 0) < case["quantity"]:
+            conn.rollback()
+            return error("Replacement reservation expired or is missing; search and reserve again", 409)
+        for part in [source] + ([replacement] if replacement else []):
+            if part["status"] not in {"active", "verified"} or not compatible(
+                required, parse_json(part["specs_json"], {})
+            )["eligible"]:
+                conn.rollback()
+                return error("Reserved stock is no longer active and compatible", 409)
         # Atomic deduction only after reservation and recorded approvals.
+        source_allocation_safe = reservation_available(
+            conn, source, plan_id, bool(replacement) and part_has_consent(source)
+        )
+        if not source_allocation_safe:
+            conn.rollback()
+            return error("Source stock is committed to another plan or the donor reserve would be violated", 409)
         if replacement and part_has_consent(source):
             # Last spare is releasable only with recorded owner consent and a
             # reserved replacement en route to the donor.
@@ -1248,6 +1765,9 @@ def create_order(conn, user):
             conn.rollback()
             return error("Stock no longer available", 409)
         if replacement:
+            if not reservation_available(conn, replacement, plan_id, False):
+                conn.rollback()
+                return error("Replacement stock is committed to another plan or its reserve would be violated", 409)
             replacement_update = conn.execute(
                 "UPDATE parts SET quantity=quantity-1,updated_at=? WHERE id=? AND quantity>reserve",
                 (now(), replacement["id"]))
@@ -1259,7 +1779,7 @@ def create_order(conn, user):
             # Donor B replenishes from supplier C: B is the buyer, C is the seller.
             cur2 = conn.execute(
                 "INSERT INTO orders(plan_id,case_id,buyer_id,seller_id,seller_company_id,source_part_id,status,amount,"
-                "part_model,engineering_approved,created_at) VALUES(NULL,?,?,?,?,?,'reserved',?,?,1,?)",
+                "part_model,quantity,engineering_approved,created_at) VALUES(NULL,?,?,?,?,?,'reserved',?,?,1,1,?)",
                 (case["id"], donor_buyer["id"], repl_seller["id"], replacement["company_id"], replacement["id"],
                  replacement["price"], replacement["model"], now()),
             )
@@ -1270,12 +1790,15 @@ def create_order(conn, user):
             )
         cur = conn.execute(
             "INSERT INTO orders(plan_id,case_id,buyer_id,seller_id,seller_company_id,source_part_id,replacement_part_id,linked_order_id,"
-            "status,amount,part_model,engineering_approved,created_at) VALUES(?,?,?,?,?,?,?,?,'reserved',?,?,1,?)",
+            "status,amount,part_model,quantity,machine_model,delivery_address,engineering_approved,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,'reserved',?,?,?,?,?,1,?)",
             (plan_id, case["id"], user["id"], seller["id"], source["company_id"], source["id"],
-             plan["replacement_part_id"], linked, plan["cost"], source["model"], now()),
+             plan["replacement_part_id"], linked, plan["cost"], source["model"], case["quantity"],
+             case["machine_model"], case["location"], now()),
         )
         conn.execute("INSERT INTO payments(order_id,amount,status,demo_reference,kind,created_at) VALUES(?,?,'initiated',?,'charge',?)",
                      (cur.lastrowid, plan["cost"], "DEMO-" + secrets.token_hex(4).upper(), now()))
+        conn.execute("UPDATE reservations SET status='consumed' WHERE plan_id=? AND status='active'", (plan_id,))
         conn.execute("UPDATE recovery_plans SET status='ordered' WHERE id=?", (plan_id,))
         log(conn, user, "order created", "orders", cur.lastrowid, f"linked replenishment order {linked or 'none'}")
         conn.commit()
@@ -1353,6 +1876,14 @@ def assign_shipment(conn, user, order_id):
         return error("Only the seller may assign delivery", 403)
     if order["status"] != "demo paid":
         return error("Demo payment must be confirmed before shipment", 409)
+    if order["linked_order_id"]:
+        replenishment = conn.execute(
+            "SELECT status FROM orders WHERE id=?", (order["linked_order_id"],)
+        ).fetchone()
+        if not replenishment or replenishment["status"] not in {
+            "dispatched", "in transit", "arrived", "delivered", "accepted",
+        }:
+            return error("Donor dispatch is blocked until the reserved replacement is in transit", 409)
     d = body()
     courier_name = str(d.get("courier_name", "")).strip()
     if not courier_name:
@@ -1442,7 +1973,7 @@ def confirm_receipt(conn, user, order_id):
     return jsonify(ok=True)
 
 
-def create_replan(conn, order, return_id=None):
+def create_replan(conn, order, return_id=None, failed_part_id=None):
     """Create a fresh case with the failed source excluded; never auto-order."""
     if not order["case_id"]:
         return None, 0
@@ -1450,8 +1981,10 @@ def create_replan(conn, order, return_id=None):
     if not case:
         return None, 0
     buyer = conn.execute("SELECT name FROM users WHERE id=?", (case["buyer_id"],)).fetchone()
+    excluded = [failed_part_id if failed_part_id is not None else order["source_part_id"]]
     result = core_plans(engine_rows(conn), case["part_model"], buyer["name"], case["downtime_rate"],
-                        [p for p in (order["source_part_id"],) if p])
+                        [part_id for part_id in excluded if part_id],
+                        required_specs=parse_json(case["required_specs_json"], {"model": case["part_model"]}))
     cur = conn.execute(
         "INSERT INTO recovery_cases(buyer_id,part_model,required_specs_json,machine_model,quantity,location,urgency,downtime_rate,status,created_at) "
         "VALUES(?,?,?,?,?,?,?,?,'replan',?)",
@@ -1462,6 +1995,77 @@ def create_replan(conn, order, return_id=None):
     if return_id:
         conn.execute("UPDATE returns SET replan_case_id=? WHERE id=?", (cur.lastrowid, return_id))
     return cur.lastrowid, len(saved)
+
+
+@api.post("/orders/<int:order_id>/failure")
+@auth
+def delivery_failure(conn, user, order_id):
+    order, problem = order_access(conn, user, order_id)
+    if problem:
+        return problem
+    shipment = conn.execute("SELECT * FROM shipments WHERE order_id=? ORDER BY id DESC LIMIT 1", (order_id,)).fetchone()
+    if user["role"] != "admin" and user["id"] not in (order["seller_id"], shipment["courier_id"] if shipment else None):
+        return error("Only the seller or assigned courier may report delivery failure", 403)
+    if order["status"] != "dispatched" or not shipment:
+        return error("A dispatched shipment is required before reporting delivery failure", 409)
+    reason = str(body().get("reason", "")).strip()
+    if not reason:
+        return error("Failure reason is required")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+        if not current or current["status"] != "dispatched":
+            conn.rollback()
+            return error("Order is no longer in a dispatched state", 409)
+        parent = conn.execute("SELECT * FROM orders WHERE linked_order_id=?", (order_id,)).fetchone()
+        pre_dispatch_replenishment_failure = bool(
+            parent and parent["status"] in {"reserved", "demo paid"}
+        )
+        if pre_dispatch_replenishment_failure:
+            conn.execute(
+                "UPDATE parts SET quantity=quantity+?,updated_at=? WHERE id=?",
+                (parent["quantity"] or 1, now(), parent["source_part_id"]),
+            )
+            conn.execute("UPDATE orders SET status='cancelled' WHERE id=?", (parent["id"],))
+            conn.execute(
+                "UPDATE payments SET status='cancelled' WHERE order_id=? AND status IN ('initiated','confirmed')",
+                (parent["id"],),
+            )
+            conn.execute("UPDATE recovery_plans SET status='cancelled' WHERE id=?", (parent["plan_id"],))
+            conn.execute(
+                "UPDATE reservations SET status='released' WHERE plan_id=? AND status='active'",
+                (parent["plan_id"],),
+            )
+        conn.execute("UPDATE orders SET status='delivery failed' WHERE id=?", (order_id,))
+        conn.execute("UPDATE shipments SET status='delivery failed' WHERE id=?", (shipment["id"],))
+        conn.execute(
+            "UPDATE payments SET status='disputed' WHERE order_id=? AND status='confirmed'",
+            (order_id,),
+        )
+        conn.execute(
+            "INSERT INTO tracking_events(shipment_id,status,detail,created_at) VALUES(?,?,?,?)",
+            (shipment["id"], "delivery failed", reason[:500], now()),
+        )
+        failed_part_id = current["source_part_id"]
+        replan_order = parent if parent else current
+        replan_id, alternatives = create_replan(conn, replan_order, failed_part_id=failed_part_id)
+        donor_risk = bool(parent and not pre_dispatch_replenishment_failure)
+        log(
+            conn, user, "delivery failure reported", "orders", order_id,
+            f"{reason[:350]}; replan case {replan_id}; donor risk {donor_risk}",
+        )
+        if donor_risk:
+            log(conn, user, "donor risk flagged", "recovery_plans", parent["plan_id"],
+                "Replacement delivery failed after donor dispatch; replan required.")
+        conn.commit()
+        return jsonify(
+            ok=True, status="delivery failed", replan_case_id=replan_id,
+            alternatives=alternatives, donor_risk=donor_risk,
+            note="Alternate plans require fresh buyer approval; no replacement order was created.",
+        )
+    except sqlite3.Error:
+        conn.rollback()
+        return error("Delivery failure could not be recorded", 409)
 
 
 @api.post("/orders/<int:order_id>/inspection")

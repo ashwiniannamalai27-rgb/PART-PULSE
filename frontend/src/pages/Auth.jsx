@@ -15,6 +15,7 @@ export default function Auth({ mode, setMode, onAuthenticated, onHome }) {
   const [form, setForm] = useState({
     company_name: '', business_type: 'factory', registration_number: '', gstin: '', udyam: '',
     representative: '', email: '', phone: '', address: '', password: '',
+    manufactured_products: '', industrial_use_cases: '',
   })
 
   const change = (key) => (event) => setForm((previous) => ({ ...previous, [key]: event.target.value }))
@@ -114,6 +115,8 @@ export default function Auth({ mode, setMode, onAuthenticated, onHome }) {
             <Field label="Contact email" required><Input type="email" value={form.email} onChange={change('email')} required /></Field>
             <Field label="Phone" required><Input value={form.phone} onChange={change('phone')} required /></Field>
             <Field label="Company address" className="span-2"><Textarea rows={2} value={form.address} onChange={change('address')} /></Field>
+            <Field label="Manufactured products" hint="Optional; one product per line." className="span-2"><Textarea rows={2} value={form.manufactured_products} onChange={change('manufactured_products')} /></Field>
+            <Field label="Industrial use cases" hint="Optional; one application per line." className="span-2"><Textarea rows={2} value={form.industrial_use_cases} onChange={change('industrial_use_cases')} /></Field>
             <Field label="Password" required hint="Minimum 8 characters" className="span-2">
               <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
                 <Input

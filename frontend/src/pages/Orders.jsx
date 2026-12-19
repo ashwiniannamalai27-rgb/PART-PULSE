@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Banknote, CheckCircle2, MessageSquare, PackageCheck, RefreshCcw, Truck } from 'lucide-react'
+import { AlertTriangle, Banknote, CheckCircle2, MessageSquare, PackageCheck, RefreshCcw, Truck, XCircle } from 'lucide-react'
 import { api, formatDateTime, formatMoney } from '../api.js'
 import { Badge, Button, EmptyState, Field, Input, Loading, Modal, Section, Select, StatusPill, Textarea } from '../components/ui.jsx'
 
@@ -24,6 +24,8 @@ export default function Orders({ session, notify, onNavigate }) {
   })
   const [returnForm, setReturnForm] = useState({ reason: 'incompatible', evidence: '' })
   const [confirmReturn, setConfirmReturn] = useState(false)
+  const [failureDialog, setFailureDialog] = useState(false)
+  const [failureReason, setFailureReason] = useState('')
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -507,11 +509,23 @@ export default function Orders({ session, notify, onNavigate }) {
                     #{order.id} · {order.part_model}
                   </strong>
                   <p className="pp-order-meta">
-                    {order.buyer} → {order.seller} · {formatMoney(order.amount)} · {formatDateTime(order.created_at)}
+                    {order.buyer} → {order.seller} · Qty {order.quantity || 1} · {formatMoney(order.amount)} · {formatDateTime(order.created_at)}
                   </p>
                 </div>
                 <div className="pp-order-actions">
                   <StatusPill status={order.status} />
+                  {isSeller(order) && order.status === 'purchase requested' && (
+                    <>
+                      <Button size="sm" disabled={busy} icon={CheckCircle2} onClick={() => run(
+                        () => api.post(`orders/${order.id}/purchase-response`, { decision: 'approve' }),
+                        'Purchase request approved; stock reserved for the buyer.'
+                      )}>Approve request</Button>
+                      <Button size="sm" variant="danger" disabled={busy} icon={XCircle} onClick={() => run(
+                        () => api.post(`orders/${order.id}/purchase-response`, { decision: 'reject' }),
+                        'Purchase request rejected.'
+                      )}>Reject</Button>
+                    </>
+                  )}
                   <Button size="sm" variant="secondary" onClick={() => open(order)}>
                     Open
                   </Button>
@@ -591,6 +605,12 @@ export default function Orders({ session, notify, onNavigate }) {
                 </Button>
               )}
 
+              {isSeller(detail) && detail.status === 'dispatched' && (
+                <Button variant="danger" icon={AlertTriangle} disabled={busy} onClick={() => setFailureDialog(true)}>
+                  Report delivery failure
+                </Button>
+              )}
+
               {isBuyer(detail) && detail.status === 'dispatched' && (
                 <div className="pp-otp-box">
                   <Field label="Delivery OTP">
@@ -662,6 +682,18 @@ export default function Orders({ session, notify, onNavigate }) {
             )}
 
             <dl className="pp-kpi-strip">
+              <div>
+                <dt>Quantity</dt>
+                <dd>{detail.quantity || 1}</dd>
+              </div>
+              <div>
+                <dt>Machine model</dt>
+                <dd>{detail.machine_model || 'Unknown'}</dd>
+              </div>
+              <div>
+                <dt>Delivery address</dt>
+                <dd>{detail.delivery_address || 'Not provided'}</dd>
+              </div>
               <div>
                 <dt>Cost</dt>
                 <dd>{formatMoney(detail.amount)}</dd>
@@ -911,6 +943,28 @@ export default function Orders({ session, notify, onNavigate }) {
             >
               Record failure
             </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal open={failureDialog} title="Report delivery failure" onClose={() => setFailureDialog(false)}>
+        <div className="form-stack">
+          <p>Failure is recorded in the tracking history and starts an alternate search. The platform will not create a replacement order.</p>
+          <Field label="Failure reason" required>
+            <Textarea rows={3} value={failureReason} onChange={(e) => setFailureReason(e.target.value)} />
+          </Field>
+          <div className="modal-actions">
+            <Button variant="secondary" disabled={busy} onClick={() => setFailureDialog(false)}>Cancel</Button>
+            <Button variant="danger" disabled={busy || !failureReason.trim()} onClick={async () => {
+              const result = await run(
+                () => api.post(`orders/${detail.id}/failure`, { reason: failureReason }),
+                'Delivery failure recorded; alternate plans need fresh buyer approval.'
+              )
+              if (result) {
+                setFailureDialog(false)
+                setFailureReason('')
+              }
+            }}>Start alternate search</Button>
           </div>
         </div>
       </Modal>
