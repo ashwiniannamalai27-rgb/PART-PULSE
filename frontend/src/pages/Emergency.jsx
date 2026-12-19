@@ -9,8 +9,12 @@ const emptyForm = {
   specs: '{"model":"BR6205"}',
 }
 
-export default function Emergency({ session, initialCaseId, notify, onNavigate }) {
-  const [form, setForm] = useState(emptyForm)
+export default function Emergency({ session, initialCaseId, initialPartModel, initialMachineModel, notify, onNavigate }) {
+  const [form, setForm] = useState({
+    ...emptyForm,
+    part_model: initialPartModel || emptyForm.part_model,
+    machine_model: initialMachineModel || emptyForm.machine_model,
+  })
   const [caseId, setCaseId] = useState(initialCaseId || null)
   const [result, setResult] = useState(null)
   const [chains, setChains] = useState([])
@@ -75,8 +79,6 @@ export default function Emergency({ session, initialCaseId, notify, onNavigate }
       await action()
       if (success) notify(success)
       if (caseId) await loadCase(caseId)
-      const discoveryData = await api.get('discovery')
-      setDiscovery(discoveryData.requests || [])
     } catch (err) {
       setError(err.message)
     } finally {
@@ -137,14 +139,14 @@ export default function Emergency({ session, initialCaseId, notify, onNavigate }
           </form>
         </Section>
 
-        <Section title="Photo / text identification" subtitle="Text identification is always available; image OCR requires Tesseract and every candidate needs human confirmation.">
+        <Section title="Photo / text identification" subtitle="OCR-supported extraction requires human confirmation.">
           <div className="form-stack">
             <Field label="Model number or extracted inventory text"><Textarea rows={4} value={identifyText} onChange={(e) => setIdentifyText(e.target.value)} placeholder="e.g. BR6205 bearing, qty 4" /></Field>
             <div className="button-row"><Button variant="secondary" disabled={busy} onClick={identify} icon={FileSearch}>Identify from text</Button>
               <label className="btn btn-secondary btn-md file-button">Upload photo <input type="file" accept="image/*" onChange={identifyFile} /></label></div>
             {identified && <div className="result-box"><strong>Extracted candidates</strong>
               {identified.candidates?.length ? identified.candidates.map((candidate) => (
-                <p key={candidate.model}><b>{candidate.model}</b> · {Math.round(candidate.confidence * 100)}% text match · human confirmation required</p>
+                <p key={candidate.model}><b>{candidate.model}</b> · {candidate.confidence} · human confirmation required</p>
               )) : <p className="muted">No candidate matched stored part models.</p>}
               <small>{identified.note}</small>
             </div>}
@@ -198,13 +200,7 @@ export default function Emergency({ session, initialCaseId, notify, onNavigate }
             {result.hidden.map((lead) => (
               <div className="list-row" key={lead.id}>
                 <div><strong>{lead.source_company?.name || 'Unknown company'}</strong><p className="muted">{lead.machine || 'registered machine'} · {lead.condition}</p></div>
-                <div className="row-right"><StatusPill status="potential" /><Button size="sm" variant="secondary" disabled={busy} onClick={() => act(() => api.post('discovery', {
-                  part_model: lead.part_model || form.part_model,
-                  source_company_id: lead.source_company?.id,
-                  machine_id: lead.machine_id || null,
-                  part_id: typeof lead.id === 'number' ? lead.id : null,
-                  case_id: caseId,
-                }), 'Targeted discovery request sent.')} icon={ArrowRight}>Request discovery</Button></div>
+                <div className="row-right"><StatusPill status="potential" /><Button size="sm" variant="secondary" disabled={busy} onClick={() => act(() => api.post('discovery', { part_model: form.part_model, source_company_id: lead.source_company?.id, machine_id: null }), 'Targeted discovery request sent.')} icon={ArrowRight}>Request discovery</Button></div>
               </div>
             ))}
           </div>
@@ -243,26 +239,7 @@ export default function Emergency({ session, initialCaseId, notify, onNavigate }
                 <div><strong>{request.part_model}</strong><p className="muted">Request #{request.id} · response: {request.response}</p></div>
                 <div className="row-right">
                   <StatusPill status={request.status} />
-                  {sourceIsMine(request) && !['verified', 'rejected'].includes(request.status) && (
-                    <DiscoveryVerification disabled={busy} onSubmit={(details) => act(async () => {
-                      await api.post(`discovery/${request.id}/respond`, {
-                        response: 'available', evidence: details.physical_evidence,
-                      })
-                      return api.post(`discovery/${request.id}/verify`, details)
-                    }, 'Owner evidence recorded; awaiting independent engineer approval.')} />
-                  )}
-                  {session?.role === 'engineer' && request.status === 'awaiting engineer approval' && (
-                    <>
-                      <Button size="sm" disabled={busy} onClick={() => act(
-                        () => api.post(`discovery/${request.id}/approve`, { decision: 'approve' }),
-                        'Discovery approved; matching stock is now verified.'
-                      )}>Approve compatibility</Button>
-                      <Button size="sm" variant="danger" disabled={busy} onClick={() => act(
-                        () => api.post(`discovery/${request.id}/approve`, { decision: 'reject' }),
-                        'Discovery rejected; stock remains unavailable.'
-                      )}>Reject</Button>
-                    </>
-                  )}
+                  {sourceIsMine(request) && <Button size="sm" variant="secondary" disabled={busy} onClick={() => act(() => api.post(`discovery/${request.id}/respond`, { response: 'needs check', evidence: 'Owner review requested' }), 'Owner response recorded.')}>Mark needs check</Button>}
                 </div>
               </div>
             ))}
@@ -296,28 +273,4 @@ export default function Emergency({ session, initialCaseId, notify, onNavigate }
 
 function ChainNode({ label, value }) {
   return <div className="chain-node"><small>{label}</small><strong>{value || 'unknown'}</strong></div>
-}
-
-function DiscoveryVerification({ disabled, onSubmit }) {
-  const [evidence, setEvidence] = useState('')
-  const [inspectionPassed, setInspectionPassed] = useState(false)
-  const [ownerApproved, setOwnerApproved] = useState(false)
-
-  return (
-    <form className="form-stack" onSubmit={(event) => {
-      event.preventDefault()
-      onSubmit({
-        physical_evidence: evidence,
-        inspection_passed: inspectionPassed,
-        owner_approved: ownerApproved,
-      })
-    }}>
-      <Field label="Physical confirmation evidence" required>
-        <Input value={evidence} onChange={(event) => setEvidence(event.target.value)} required />
-      </Field>
-      <label className="check-row"><input type="checkbox" checked={inspectionPassed} onChange={(event) => setInspectionPassed(event.target.checked)} /> Qualified staff inspected this part</label>
-      <label className="check-row"><input type="checkbox" checked={ownerApproved} onChange={(event) => setOwnerApproved(event.target.checked)} /> I approve this disclosure on behalf of the owner</label>
-      <Button size="sm" type="submit" disabled={disabled || !evidence.trim() || !inspectionPassed || !ownerApproved}>Submit for engineer review</Button>
-    </form>
-  )
 }

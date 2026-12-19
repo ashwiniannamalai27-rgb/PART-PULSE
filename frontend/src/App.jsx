@@ -480,6 +480,8 @@ export default function App() {
         <Emergency
           {...pageProps}
           initialCaseId={options.caseId}
+          initialPartModel={options.partModel}
+          initialMachineModel={options.machineModel}
         />
       )
       break

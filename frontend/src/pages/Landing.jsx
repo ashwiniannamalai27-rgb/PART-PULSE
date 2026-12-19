@@ -1,5 +1,5 @@
 
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
   Activity, AlertTriangle, ArrowRight,
   Boxes, CheckCircle2, Network, Search,
@@ -100,13 +100,41 @@ export default function Landing({
   marketplace
 }) {
   const [searchValue, setSearchValue] = useState('')
+  const heroSlides = [
+    { image: '/images/factory.jpg', position: 'center 48%', label: 'Industrial operations' },
+    { image: '/images/production.jpg', position: 'center 52%', label: 'Production recovery' },
+    { image: '/images/warehouse.jpg', position: 'center 58%', label: 'Connected inventory' },
+  ]
+  const [heroIndex, setHeroIndex] = useState(0)
+  const [heroPaused, setHeroPaused] = useState(false)
+
+  useEffect(() => {
+    if (heroPaused) return undefined
+    const timer = window.setInterval(() => {
+      setHeroIndex((current) => (current + 1) % heroSlides.length)
+    }, 6500)
+    return () => window.clearInterval(timer)
+  }, [heroPaused, heroSlides.length])
+
+  function moveHero(direction) {
+    setHeroIndex((current) => (current + direction + heroSlides.length) % heroSlides.length)
+  }
+
+  const heroSlide = heroSlides[heroIndex]
 
   return (
     <div className="landing pp-landing">
 
       <main>
 
-        <section id="home" className="pp-hero">
+        <section
+          id="home"
+          className="pp-hero pp-hero-slider"
+          style={{
+            '--hero-image': `url("${heroSlide.image}")`,
+            '--hero-position': heroSlide.position,
+          }}
+        >
 
           <div className="pp-hero-copy">
             <div className="pp-kicker">
@@ -237,6 +265,27 @@ export default function Landing({
               Dispatch requires verified donor protection
               and participating-company approval.
             </div>
+          </div>
+
+          <div className="pp-hero-controls" aria-label="Hero carousel controls">
+            <button type="button" aria-label="Previous hero slide" onClick={() => moveHero(-1)}>←</button>
+            <div className="pp-hero-dots" role="tablist" aria-label="Hero slides">
+              {heroSlides.map((slide, index) => (
+                <button
+                  key={slide.label}
+                  type="button"
+                  role="tab"
+                  aria-selected={heroIndex === index}
+                  aria-label={`Show ${slide.label}`}
+                  className={heroIndex === index ? 'active' : ''}
+                  onClick={() => setHeroIndex(index)}
+                />
+              ))}
+            </div>
+            <button type="button" aria-label={heroPaused ? 'Play hero carousel' : 'Pause hero carousel'} onClick={() => setHeroPaused((current) => !current)}>
+              {heroPaused ? '▶' : 'Ⅱ'}
+            </button>
+            <button type="button" aria-label="Next hero slide" onClick={() => moveHero(1)}>→</button>
           </div>
         </section>
 

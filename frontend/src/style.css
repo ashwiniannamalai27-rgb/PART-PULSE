@@ -1,7 +1,14 @@
 :root {
-  /* Fonts */
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  /* Industrial Luxury design tokens */
+  --font-sans: 'Manrope', 'Segoe UI', Arial, sans-serif;
+  --font-heading: 'Space Grotesk', 'Segoe UI', Arial, sans-serif;
+  --font-mono: 'IBM Plex Mono', 'Cascadia Mono', Consolas, monospace;
+
+  --obsidian: #151515;
+  --copper: #ff783e;
+  --ivory: #f7f5f0;
+  --stone: #d6d3cd;
+  --graphite: #292929;
 
   /* Neutrals */
   --white: #ffffff;
@@ -52,7 +59,7 @@ body {
 
 h1, h2, h3, h4, h5, h6 {
   margin: 0;
-  font-family: var(--font-sans);
+  font-family: var(--font-heading);
   color: var(--navy-950);
   line-height: 1.2;
   letter-spacing: -0.02em;
@@ -338,4 +345,115 @@ button:active:not(:disabled) {
   .chat-message { max-width: 100%; }
   .modal { padding: 18px; }
   .toast { left: 14px; right: 14px; bottom: 14px; }
+}
+
+/* Industrial Luxury theme overrides */
+:root {
+  --radius: 10px;
+  --shadow: 0 10px 30px rgba(21, 21, 21, 0.08);
+}
+
+body {
+  background: var(--ivory);
+  color: var(--obsidian);
+}
+
+.btn-primary {
+  background: var(--copper);
+  color: var(--obsidian);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: #ff8a5c;
+}
+
+.btn-secondary {
+  border-color: var(--stone);
+  color: var(--obsidian);
+}
+
+.eyebrow,
+.badge-info,
+.market-home-eyebrow,
+.market-eyebrow,
+.pp-section-label,
+.public-links > button.active {
+  color: var(--copper);
+}
+
+.public-navbar {
+  background: rgba(21, 21, 21, 0.97);
+  border-bottom-color: rgba(255, 255, 255, 0.1);
+  color: var(--white);
+}
+
+.public-brand,
+.public-brand strong,
+.public-menu-toggle {
+  color: var(--white);
+}
+
+.public-brand small {
+  color: var(--stone);
+}
+
+.public-logo,
+.company-profile-icon,
+.market-home-company-icon {
+  background: var(--copper);
+  color: var(--obsidian);
+}
+
+.public-links > button:not(.btn) {
+  color: #d6d3cd;
+}
+
+.public-links > button:not(.btn)::after {
+  background: var(--copper);
+}
+
+.public-footer {
+  background: var(--obsidian);
+}
+
+.adaptive-image {
+  position: relative;
+  overflow: hidden;
+  background: var(--slate-100);
+}
+
+.adaptive-image > img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.adaptive-image-fallback {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  background: var(--graphite);
+  color: var(--ivory);
+}
+
+.adaptive-image-fallback > img {
+  display: none;
+}
+
+.adaptive-image-fallback span {
+  font-family: var(--font-heading);
+  font-size: 22px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  color: var(--copper);
+}
+
+.adaptive-image-fallback small {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  color: var(--stone);
+  font-size: 10px;
 }

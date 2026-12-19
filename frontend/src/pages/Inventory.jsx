@@ -9,10 +9,6 @@ const emptyPart = {
   source: 'company record', status: 'active', return_terms: 'Demo: 7-day inspection window', criticality: 'normal',
 }
 
-const emptyMachine = {
-  model: '', serial_number: '', status: 'active', last_used: 'unknown', owner_permission: 'not requested',
-}
-
 export default function Inventory({ notify }) {
   const [tab, setTab] = useState('parts')
   const [parts, setParts] = useState([])
@@ -22,12 +18,11 @@ export default function Inventory({ notify }) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [edit, setEdit] = useState(null)
-  const [machineEdit, setMachineEdit] = useState(null)
   const [confirm, setConfirm] = useState(null)
-  const [companyProfile, setCompanyProfile] = useState(null)
-  const [companyForm, setCompanyForm] = useState({ business_type: '', manufactured_products: '', industrial_use_cases: '' })
   const [partForm, setPartForm] = useState(emptyPart)
-  const [machineForm, setMachineForm] = useState(emptyMachine)
+  const [machineForm, setMachineForm] = useState({
+    model: '', serial_number: '', status: 'active', last_used: 'unknown', owner_permission: 'not requested',
+  })
   const [importSource, setImportSource] = useState('excel')
   const [busy, setBusy] = useState(false)
 
@@ -35,23 +30,15 @@ export default function Inventory({ notify }) {
     setLoading(true)
     setError('')
     try {
-      const [inventory, machineData, importData, me] = await Promise.all([
+      const [inventory, machineData, importData] = await Promise.all([
         api.get('inventory'),
         api.get('machines'),
         api.get('import'),
-        api.get('auth/me'),
       ])
       setParts(inventory.parts || [])
       setHistory(inventory.history || [])
       setMachines(machineData.machines || [])
       setStaged(importData.rows || [])
-      const profile = me.company_profile
-      setCompanyProfile(profile)
-      setCompanyForm({
-        business_type: profile?.business_type || '',
-        manufactured_products: (profile?.manufactured_products || []).join('\n'),
-        industrial_use_cases: (profile?.industrial_use_cases || []).join('\n'),
-      })
     } catch (err) {
       setError(err.message)
     } finally {
@@ -121,16 +108,6 @@ export default function Inventory({ notify }) {
       () => api.post(`import/${row.id}/review`, { decision, reviewed }),
       decision === 'approve' ? 'Approved row published to inventory.' : 'Row rejected.'
     )
-  }
-
-  async function saveCompanyProfile(event) {
-    event.preventDefault()
-    const toList = (value) => value.split(/[\n,]/).map((item) => item.trim()).filter(Boolean)
-    await run(() => api.put('company/profile', {
-      business_type: companyForm.business_type,
-      manufactured_products: toList(companyForm.manufactured_products),
-      industrial_use_cases: toList(companyForm.industrial_use_cases),
-    }), 'Company profile updated.')
   }
 
   return (
@@ -374,20 +351,6 @@ export default function Inventory({ notify }) {
         <Loading />
       ) : (
         <>
-          <Section title="Company profile" subtitle="Public capability details help buyers identify relevant suppliers.">
-            <form className="form-grid" onSubmit={saveCompanyProfile}>
-              <Field label="Business type">
-                <Input value={companyForm.business_type} onChange={(e) => setCompanyForm({ ...companyForm, business_type: e.target.value })} required />
-              </Field>
-              <Field label="Manufactured products" hint="One product per line.">
-                <Textarea rows={2} value={companyForm.manufactured_products} onChange={(e) => setCompanyForm({ ...companyForm, manufactured_products: e.target.value })} />
-              </Field>
-              <Field label="Industrial use cases" hint="One application per line.">
-                <Textarea rows={2} value={companyForm.industrial_use_cases} onChange={(e) => setCompanyForm({ ...companyForm, industrial_use_cases: e.target.value })} />
-              </Field>
-              <div><Button type="submit" disabled={busy || !companyProfile}>Save company profile</Button></div>
-            </form>
-          </Section>
           <Tabs
             active={tab}
             onChange={setTab}
@@ -448,14 +411,7 @@ export default function Inventory({ notify }) {
                 className="pp-inv-machine-form"
                 onSubmit={(e) => {
                   e.preventDefault()
-                  const action = machineEdit
-                    ? api.put(`machines/${machineEdit.id}`, machineForm)
-                    : api.post('machines', machineForm)
-                  run(async () => {
-                    await action
-                    setMachineEdit(null)
-                    setMachineForm(emptyMachine)
-                  }, machineEdit ? 'Machine updated.' : 'Machine added.')
+                  run(() => api.post('machines', machineForm), 'Machine added.')
                 }}
               >
                 <Field label="Machine model" required>
@@ -496,9 +452,8 @@ export default function Inventory({ notify }) {
                 </Field>
                 <div className="pp-inv-form-end">
                   <Button type="submit" disabled={busy} icon={Plus}>
-                    {machineEdit ? 'Save machine' : 'Add machine'}
+                    Add machine
                   </Button>
-                  {machineEdit && <Button type="button" variant="secondary" onClick={() => { setMachineEdit(null); setMachineForm(emptyMachine) }}>Cancel edit</Button>}
                 </div>
               </form>
 
@@ -509,12 +464,6 @@ export default function Inventory({ notify }) {
                   { key: 'status', label: 'Status', render: (r) => <StatusPill status={r.status} /> },
                   { key: 'last_used', label: 'Last used' },
                   { key: 'owner_permission', label: 'Permission' },
-                  { key: 'actions', label: 'Actions', render: (r) => (
-                    <div className="pp-inv-actions">
-                      <Button size="sm" variant="secondary" icon={Pencil} onClick={() => { setMachineForm({ ...emptyMachine, ...r }); setMachineEdit(r) }}>Edit</Button>
-                      <Button size="sm" variant="ghost" icon={Trash2} disabled={busy || r.status === 'retired'} onClick={() => run(() => api.delete(`machines/${r.id}`), 'Machine retired.')}>Retire</Button>
-                    </div>
-                  ) },
                 ]}
                 rows={machines}
                 emptyText="No machines registered."

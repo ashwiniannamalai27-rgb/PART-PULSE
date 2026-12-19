@@ -14,23 +14,11 @@ import {
 } from '../components/ui.jsx'
 
 import './Catalogue.css'
+import { partImageFor } from '../imageRegistry.js'
 
 function ProductImage({ part }) {
   const [failed, setFailed] = useState(false)
-
-  const name = `${part.model || ''} ${part.name || ''}`.toLowerCase()
-
-  let image = 'spare-parts.jpg'
-
-  if (/bearing|br6205|6205|6204/.test(name)) {
-    image = 'bearing.jpg'
-  } else if (name.includes('motor')) {
-    image = 'motor.jpg'
-  } else if (name.includes('gear')) {
-    image = 'gear.jpg'
-  } else if (name.includes('pump')) {
-    image = 'pump.jpg'
-  }
+  const image = partImageFor(part.model, part.name)
 
   return (
     <div className="market-image">
@@ -38,7 +26,7 @@ function ProductImage({ part }) {
         <Package size={65} />
       ) : (
         <img
-          src={`/images/${image}`}
+          src={image}
           alt={`${part.model} illustrative spare part`}
           loading="lazy"
           onError={() => setFailed(true)}
@@ -69,6 +57,7 @@ export default function Catalogue({ notify, onNavigate, onRequireLogin, session,
   const [address, setAddress] = useState('')
   const [loading, setLoading] = useState(false)
   const [purchaseBusy, setPurchaseBusy] = useState(false)
+  const [purchaseError, setPurchaseError] = useState('')
   const [error, setError] = useState('')
   const [showFilters, setShowFilters] = useState(false)
 
@@ -130,6 +119,7 @@ export default function Catalogue({ notify, onNavigate, onRequireLogin, session,
       onRequireLogin('catalogue', { purchasePartId: part.id })
       return
     }
+    setPurchaseError('')
     setSelectedPart(part)
     setQuantity('1')
     setMachine('')
@@ -137,21 +127,28 @@ export default function Catalogue({ notify, onNavigate, onRequireLogin, session,
   }
 
   async function submitPurchaseRequest() {
-    if (!selectedPart || !validQuantity) return
+    if (!selectedPart || !validQuantity || purchaseBusy) return
     setPurchaseBusy(true)
-    setError('')
+    setPurchaseError('')
     try {
-      await api.post('purchase-requests', {
+      const response = await api.post('purchase-requests', {
         part_id: selectedPart.id,
         quantity: Number(quantity),
         machine_model: machine,
         delivery_address: address,
       })
-      notify('Purchase request sent to the supplier. Stock is not reserved until approved.')
+      if (!response?.id || !response?.status) {
+        throw new Error('The server did not confirm the purchase request.')
+      }
+      notify(
+        `Purchase request #${response.id} created (${response.status}). ${
+          response.note || 'Supplier approval is required before stock is reserved.'
+        }`
+      )
       setSelectedPart(null)
       onNavigate('orders')
     } catch (err) {
-      setError(err.message)
+      setPurchaseError(err.message)
     } finally {
       setPurchaseBusy(false)
     }
@@ -629,8 +626,16 @@ export default function Catalogue({ notify, onNavigate, onRequireLogin, session,
             </div>
 
             <div className="banner banner-info">
-              This submits a purchase request to the supplier. Stock is not reserved until they approve current availability.
+              A purchase request is not an order confirmation. The supplier must
+              approve current surplus before stock is reserved. Confirm machine
+              compatibility with the supplier before proceeding to payment.
             </div>
+
+            {purchaseError && (
+              <div className="banner banner-error" role="alert">
+                {purchaseError}
+              </div>
+            )}
 
             <div className="button-row">
 
@@ -644,10 +649,24 @@ export default function Catalogue({ notify, onNavigate, onRequireLogin, session,
 
               <Button
                 icon={ArrowRight}
+                disabled={purchaseBusy}
+                onClick={() => {
+                  setSelectedPart(null)
+                  onNavigate('emergency', {
+                    partModel: selectedPart.model,
+                    machineModel: machine,
+                  })
+                }}
+              >
+                Open recovery workspace
+              </Button>
+
+              <Button
+                icon={ShoppingCart}
                 disabled={purchaseBusy || !validQuantity}
                 onClick={submitPurchaseRequest}
               >
-                {purchaseBusy ? 'Sending request…' : 'Send purchase request'}
+                {purchaseBusy ? 'Submitting request…' : 'Submit Purchase Request'}
               </Button>
 
             </div>

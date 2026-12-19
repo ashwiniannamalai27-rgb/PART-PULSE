@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { ArrowRight, Factory, Package, Search, ShoppingCart, Tag } from 'lucide-react'
 import { api, formatMoney } from '../api.js'
 import { Button } from '../components/ui.jsx'
+import { partImageFor } from '../imageRegistry.js'
 import './MarketplaceHome.css'
 
 function categoryFor(model = '') {
@@ -16,16 +17,12 @@ function categoryFor(model = '') {
 
 function PartImage({ model }) {
   const [failed, setFailed] = useState(false)
-  const value = (model || '').toLowerCase()
-  const image = value.includes('pump') ? 'pump.jpg'
-    : /bearing|br\d|620\d/.test(value) ? 'bearing.jpg'
-      : value.includes('belt') ? 'spare-parts.jpg'
-        : value.includes('motor') ? 'motor.jpg' : 'gear.jpg'
+  const image = partImageFor(model)
 
   return (
     <div className="home-part-image">
       {failed ? <Package size={38} aria-hidden="true" /> : (
-        <img src={`/images/${image}`} alt="Illustrative spare part" loading="lazy" onError={() => setFailed(true)} />
+        <img src={image} alt="Illustrative spare part" loading="lazy" onError={() => setFailed(true)} />
       )}
       <span>Illustrative image</span>
     </div>

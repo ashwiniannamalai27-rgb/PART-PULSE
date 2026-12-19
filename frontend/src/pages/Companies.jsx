@@ -50,10 +50,6 @@ export default function Companies({ companyId, onNavigate, onRequireLogin }) {
             <div><h1>{profile?.name || 'Company'}</h1><p>{profile?.business_type || 'Industrial supplier'}</p></div>
           </div>
           <div className="banner banner-info"><ShieldCheck size={18} /> Published listings only. Private inventory quantities, reserves and internal evidence are not shown.</div>
-          <div className="detail-grid detail-grid-two">
-            <div><dt>Manufactured products</dt><dd>{profile?.manufactured_products?.length ? profile.manufactured_products.join(', ') : 'Not specified'}</dd></div>
-            <div><dt>Industrial use cases</dt><dd>{profile?.industrial_use_cases?.length ? profile.industrial_use_cases.join(', ') : 'Not specified'}</dd></div>
-          </div>
         </section>
         <section className="section-card">
           <div className="section-heading"><div><h2>Available parts</h2><p>{parts.length} public listing{parts.length === 1 ? '' : 's'}</p></div></div>
