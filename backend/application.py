@@ -35,7 +35,8 @@ init_schema()
 
 api = Blueprint("application_api", __name__)
 
-UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "uploads")
+DEFAULT_UPLOAD_DIR = "/tmp/uploads" if os.environ.get("VERCEL") else os.path.join(os.path.dirname(__file__), "uploads")
+UPLOAD_DIR = os.environ.get("UPLOAD_DIR", DEFAULT_UPLOAD_DIR)
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "csv", "xlsx", "xls"}
